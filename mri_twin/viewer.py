@@ -14,9 +14,10 @@ from matplotlib.patches import Rectangle
 from scipy.ndimage import map_coordinates
 
 from .geometry import Scanner, WaterSphere
-from .importers import load_mesh, load_nifti
+from .importers import load_mesh, load_nifti, nifti_frames
+from .pd_volume import PDVolume
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
-from .preview import acquire, validate_preview, resource_estimate
+from .preview import acquire, validate_preview, resource_estimate, coverage_warning
 from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
 
@@ -122,13 +123,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.brain_actors=[]; self._calibration_identity=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.4")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.4.1")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.4"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.4.1"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -367,7 +368,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{mode} ME-GRE\n{len(p.te_ms)} echo(es)")
             self.acquisition_mode.setText("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition")
             self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · ideal top-hat excitation" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
-            if self.imported is None:
+            if self.imported is None or self.scanner.phantom.kind=="pd_volume":
                 try:
                     _,stats=shim_fit(p,h,self.scanner.phantom)
                     self.shim_info.setText(f"B0 std: {stats['pre_std_hz']:.3f} → {stats['post_std_hz']:.3f} Hz | RMS: {stats['pre_rms_hz']:.3f} → {stats['post_rms_hz']:.3f} Hz | ROI {stats['roi_samples']} samples")
@@ -382,7 +383,9 @@ class MainWindow(QtWidgets.QMainWindow):
             sar="Unavailable (no absorption calibration)" if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
-            self.validation.setText(message); self.validation.setStyleSheet("color:"+("#ffae91" if t["errors"] else "#85d4ba"))
+            warning=coverage_warning(p,self.scanner) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            if warning:message+="\n"+warning
+            self.validation.setText(message); self.validation.setStyleSheet("color:"+("#ffae91" if t["errors"] else "#edc16e" if warning else "#85d4ba"))
             self._draw_sequence(p,t); self._update_fov(p); self._refresh_views()
         except Exception as exc:
             self.validation.setText(str(exc)); self.validation.setStyleSheet("color:#ffae91")
@@ -551,7 +554,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 if radius not in (0.,35.):raise ValueError("Built-in sphere supports inner radius 0 or 35 mm.")
                 self._load_builtin(doc["phantom"],radius)
             elif path.lower().endswith((".nii",".nii.gz")):
-                self._load_model(lambda:load_nifti(path))
+                frames=nifti_frames(path); frame=None
+                if frames>1:
+                    value,ok=QtWidgets.QInputDialog.getInt(self,"Select NIfTI frame",f"Choose a 3D frame (1–{frames}):",1,1,frames)
+                    if not ok:return
+                    frame=value-1
+                self._load_model(lambda:load_nifti(path,frame))
             else:
                 unit,ok=QtWidgets.QInputDialog.getItem(self,"Mesh units","Source coordinate units:",["mm","cm","m"],0,False)
                 if ok:self._load_model(lambda:load_mesh(path,unit))
@@ -561,20 +569,61 @@ class MainWindow(QtWidgets.QMainWindow):
         for actor,_ in self.brain_actors:self.plotter.remove_actor(actor,reset_camera=False,render=False)
         self.brain_actors=[]
 
+    def _choose_pd_proxy(self,model):
+        if model.kind!="volume":return None
+        answer=QtWidgets.QMessageBox.question(self,"Use image as relative proton density?",
+            "Load for planning only, or use intensity as a relative proton-density proxy for H1 GRE?\n\n"
+            "A PD-weighted MRI is not a quantitative PD map. Coil shading and acquisition contrast may be present. "
+            "This mode assumes spatially uniform relaxation and no tissue-specific chemical shift.\n\n"
+            "Yes: configure proxy relaxation. No: planning only.",
+            QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return None
+        d=QtWidgets.QDialog(self); d.setWindowTitle("PD proxy relaxation assumptions")
+        form=QtWidgets.QFormLayout(d)
+        info=QtWidgets.QLabel("Illustrative uniform values, not inferred from the source image.")
+        info.setWordWrap(True); form.addRow(info)
+        values=[]
+        for label,default in [("T1 (ms)",1200.),("T2 (ms)",80.),("T2* (ms)",50.)]:
+            w=spin(.1,10000,default,5,2); form.addRow(label,w); values.append(w)
+        buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(d.accept); buttons.rejected.connect(d.reject); form.addRow(buttons)
+        if d.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return None
+        return PDVolume.from_model(model,*[w.value()/1000 for w in values])
+
     def _load_model(self,loader):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             model=loader(); alpha=self.opacity.value()/100
             if model.kind=="mesh":actor=self.plotter.add_mesh(model.dataset,color="#55c8ef",opacity=alpha,smooth_shading=True,reset_camera=False)
             else:
-                actor=self.plotter.add_volume(model.dataset,scalars="intensity",cmap="gray",clim=model.clim,opacity="linear",show_scalar_bar=False,reset_camera=False,shade=False)
-                self._volume_opacity(actor,model.clim,alpha)
+                # A GPU/VTK volume-rendering error must not prevent use of
+                # the orthogonal planning slices or the CPU acquisition model.
+                actor=None
+                try:
+                    actor=self.plotter.add_volume(model.dataset,scalars="intensity",cmap="gray",clim=model.clim,opacity="linear",show_scalar_bar=False,reset_camera=False,shade=False,name="imported_volume")
+                    self._volume_opacity(actor,model.clim,alpha)
+                except Exception as exc:
+                    self.plotter.remove_actor("imported_volume",reset_camera=False,render=False)
+                    actor=None
+                    self.statusBar().showMessage(f"3D volume rendering unavailable; orthogonal slices retained: {exc}")
             if self.import_actor is not None and self.import_actor is not actor:self.plotter.remove_actor(self.import_actor,reset_camera=False)
             self._clear_brain()
             self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False); self.fat_actor.SetVisibility(False)
+            self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=.035))
             self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
             self._settings_changed(); self.plotter.render()
             self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
+            QtWidgets.QApplication.restoreOverrideCursor()
+            try:
+                proxy=self._choose_pd_proxy(model)
+                if proxy is not None:
+                    self.scanner=replace(self.scanner,phantom=proxy)
+                    self.model_info.setText(f"{model.name}\n{model.description}\nRelative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms")
+                    self._settings_changed()
+                    self.side_status.setText("PD proxy ready for H1 scan. Run localizer if needed.")
+            except Exception as exc:self._error("PD proxy unavailable; planning image retained",exc)
+            finally:QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         except Exception as exc:self._error("Import",exc)
         finally:QtWidgets.QApplication.restoreOverrideCursor()
 
@@ -627,8 +676,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _scan(self):
         if self.worker is not None or self.export_worker is not None:return
         try:
-            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Select a built-in quantitative phantom (.json) to scan.")
-            p,h=self._protocol(),self._hardware(); validate_preview(p,h,self.scanner)
+            if self.imported is not None and self.scanner.phantom.kind!="pd_volume":raise ValueError("Planning-only model. Reload a NIfTI and choose relative PD proxy, or load a built-in quantitative phantom.")
+            p,h=self._protocol(),self._hardware(); t=validate_preview(p,h,self.scanner)
+            if t["coverage_warning"]:
+                answer=QtWidgets.QMessageBox.warning(self,"FOV coverage",t["coverage_warning"]+"\n\nProceed with scan?",QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.Yes)
+                if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
         except Exception as exc:self._error("Cannot scan",exc);return
         self.progress.setValue(0); self.side_status.setText("Simulating ideal GRE preview…")
         self.settings.setEnabled(False); self.sidebar.setEnabled(False)
@@ -647,6 +699,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.voxel=tuple(n//2 for n in shape)
             self.result_plane.setEnabled(shape[2]>1)
             if shape[2]==1:self.result_plane.setCurrentIndex(0)
+            pd_label="Relative PD proxy"
+            pd_index=self.result_map.findText(pd_label)
+            if "relative_pd_map" in result and pd_index<0:self.result_map.addItem(pd_label)
+            elif "relative_pd_map" not in result and pd_index>=0:self.result_map.removeItem(pd_index)
             # Fixed window across echoes, computed over material voxels in slabs
             # to avoid allocating another entire 4D array.
             labels=result["tissue_labels"]
@@ -724,6 +780,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 both=max(float(np.max(np.abs(cut(r["b0_pre_hz"])))),float(np.max(np.abs(cut(r["b0_post_hz"])))),1e-6)
                 map_title=map_name+" (Hz, common scale)"; cmap="coolwarm"; low=-both; high=both
             elif map_name=="B1+ scale":map_data=cut(r["b1_scale_map"]); map_title="B1+ / nominal"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
+            elif map_name=="Relative PD proxy":map_data=cut(r["relative_pd_map"]); map_title=map_name; cmap="gray"; low=0; high=1
             elif map_name=="Tissue labels":map_data=cut(r["tissue_labels"]); map_title="Tissue labels"; cmap="tab10"; low=0; high=9
             elif map_name=="Mixed tissue fraction":
                 fr=np.stack([cut(a) for a in r["tissue_fractions"]]); map_data=1-np.maximum(fr.max(axis=0),1-fr.sum(axis=0)); map_title="1 − dominant fraction (incl. air)"; cmap="magma"; low=0; high=1
@@ -742,6 +799,7 @@ class MainWindow(QtWidgets.QMainWindow):
             xyz=r["affine_mm"]@np.array([*idx,1.])
             location=f"Voxel {idx} | scanner (mm): ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f})"
             tissue={0:"air/background",1:"water / CSF",2:"fat-like",3:"gray matter-like",4:"white matter-like"}.get(int(r["tissue_labels"][idx]),"unknown")
+            if "relative_pd_map" in r:tissue=f"PD proxy {r['relative_pd_map'][idx]:.4f}"
             val=r["complex_image"][(e,*idx)]; coil=sens[idx]
             lines=[location+f" | {tissue} | B0 {r['b0_post_hz'][idx]:+.3f} Hz · B1 scale {r['b1_scale_map'][idx]:.3f}",
                    f"Selected echo: |M|={abs(val):.6g} a.u. · phase={np.angle(val):.5f} rad · Rx {c+1}: |C|={abs(coil):.5g}, phase={np.angle(coil):.5f} rad",
@@ -756,6 +814,7 @@ class MainWindow(QtWidgets.QMainWindow):
         checks={}
         container=QtWidgets.QWidget(); l=QtWidgets.QVBoxLayout(container)
         for key,label in PRODUCTS.items():
+            if key=="relative_pd_map" and key not in self.result:continue
             w=QtWidgets.QCheckBox(label); w.setChecked(key in ("kspace","receive_sensitivity","nifti_magnitude","nifti_phase"))
             checks[key]=w; l.addWidget(w)
         l.addStretch(); layout.addWidget(scroll(container))

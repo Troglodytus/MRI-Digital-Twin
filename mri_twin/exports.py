@@ -15,6 +15,7 @@ PRODUCTS={
     "receive_phase":"Receive sensitivity phase maps (rad)",
     "tissue_labels":"Tissue labels (0 air / 1 water / 2 fat / 3 GM / 4 WM)",
     "tissue_fractions":"Subvoxel tissue volume fractions (tissue,x,y,z)",
+    "relative_pd_map":"Imported relative PD proxy (when available)",
     "b0_pre_hz":"B0 before shim (Hz)",
     "b0_post_hz":"B0 after shim (Hz)",
     "b1_scale_map":"Relative B1+ map",

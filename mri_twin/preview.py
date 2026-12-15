@@ -49,10 +49,28 @@ def resource_estimate(p,s):
     n=int(np.prod(p.matrix,dtype=np.int64))
     e=len(p.te_ms); c=s.receive.channels
     # Raw, sensitivities, combined complex, magnitude, phase and tissue labels.
-    disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1)
+    disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(4 if s.phantom.kind=="pd_volume" else 0))
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
     ram=n*160+128*2**20
     return disk,ram
+
+
+def coverage_warning(p,s):
+    """Warn about cropping in encoded dimensions. No wraparound simulation yet."""
+    q=s.phantom
+    if hasattr(q,"bounds_mm"):
+        bounds=np.asarray(q.bounds_mm)
+    else:
+        center=np.asarray(q.center_m)*1000
+        radius=q.radius_m*1000
+        extent=np.array([.90,1.,.96])*radius if q.kind=="brain" else np.full(3,radius)
+        bounds=np.column_stack((center-extent,center+extent))
+    lo=np.asarray(p.center_mm)-np.asarray(p.fov_mm)/2
+    hi=np.asarray(p.center_mm)+np.asarray(p.fov_mm)/2
+    dims=2 if p.is_2d else 3
+    axes=["XYZ"[i] for i in range(dims) if lo[i]>bounds[i,0]+1e-6 or hi[i]<bounds[i,1]-1e-6]
+    return ("Phantom extends outside FOV ("+", ".join(axes)+"). Acquisition allowed: tissue is cropped, not aliased/wrapped."
+            if axes else "")
 
 
 def validate_preview(p,h,s):
@@ -60,10 +78,9 @@ def validate_preview(p,h,s):
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
         raise ValueError("Inner sphere must be smaller than outer sphere.")
-    for axis,(f,c,pc) in enumerate(zip(p.fov_mm,p.center_mm,s.phantom.center_m)):
-        if axis==2 and p.is_2d:continue
-        if f/2-abs(c-pc*1000)<s.phantom.radius_m*1000:
-            raise ValueError("Phantom extends outside FOV; run localizer or enlarge FOV.")
+    t["coverage_warning"]=coverage_warning(p,s)
+    if s.phantom.kind=="pd_volume" and h.nucleus!="1H":
+        raise ValueError("PD-weighted proton image proxy is only supported for 1H, not 2H tracer imaging.")
     if h.supersampling not in (1,2,3,4) or not 2<=h.field_bins<=32:
         raise ValueError("Supersampling must be 1–4 and field bins 2–32.")
     if not 0<h.kspace_fraction_pct<=100 or h.noise_std<0 or h.b1_scale<=0 or h.d2_relative_concentration<0:
@@ -110,7 +127,8 @@ def tissue_parameters(s,h):
     q=s.phantom
     df=h.uniform_b0_offset_hz-h.carrier_offset_hz
     tissues=[dict(label=1,name="water / CSF",pd=q.proton_density,t1_s=q.t1_s,
-                  t2_s=q.t2_s,t2star_s=q.t2_s,offset_hz=df)]
+                  t2_s=q.t2_s,t2star_s=getattr(q,"t2star_s",q.t2_s),offset_hz=df)]
+    if q.kind=="pd_volume":tissues[0]["name"]="PD proxy / uniform relaxation"
     if q.inner_radius_m>0 or q.kind=="brain":
         tissues.append(dict(label=2,name="fat-like",pd=q.fat_proton_density,t1_s=q.fat_t1_s,
                       t2_s=q.fat_t2_s,t2star_s=q.fat_t2star_s,
@@ -167,20 +185,25 @@ def fft_engine(mode):
     return transform,"CPU (SciPy FFT)"
 
 
-def occupancy(axes,p,s,sl,tissues,h):
+def occupancy(axes,p,s,sl,tissues,h,return_pd=False):
     """Subvoxel sample fractions including through-slice integration for Nz=1."""
     xyz=np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1)
     k=h.supersampling
     offsets=(np.arange(k)+.5)/k-.5
     count=np.zeros((len(tissues),*xyz.shape[:-1]),np.float32)
+    pd=np.zeros(xyz.shape[:-1],np.float32) if return_pd else None
     for dx in offsets:
         for dy in offsets:
             for dz in offsets:
                 shift=np.asarray([dx,dy,dz])*p.voxel_mm
-                labels=s.phantom.tissue_labels((xyz+shift)*1e-3)
+                points=(xyz+shift)*1e-3
+                if return_pd:
+                    values=s.phantom.pd_at(points)
+                    pd+=values; labels=(values>0).astype(np.uint8)
+                else:labels=s.phantom.tissue_labels(points)
                 for j,t in enumerate(tissues):count[j]+=(labels==t["label"])
     count/=k**3
-    return xyz,count
+    return (xyz,count,pd/k**3) if return_pd else (xyz,count)
 
 
 def acquire(p,h,s=None,progress=lambda x:None):
@@ -195,6 +218,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
     try:
         labels=out.allocate("tissue_labels",shape,np.uint8)
         fractions=out.allocate("tissue_fractions",(len(tissues),*shape),np.float32)
+        pd_map=out.allocate("relative_pd_map",shape,np.float32) if s.phantom.kind=="pd_volume" else None
         pre=out.allocate("b0_pre_hz",shape,np.float32)
         post=out.allocate("b0_post_hz",shape,np.float32)
         b1=out.allocate("b1_scale_map",shape,np.float32)
@@ -202,7 +226,10 @@ def acquire(p,h,s=None,progress=lambda x:None):
         fmin,fmax=np.inf,-np.inf
         for z in range(0,shape[2],slab):
             sl=slice(z,min(z+slab,shape[2]))
-            xyz,count=occupancy(axes,p,s,sl,tissues,h)
+            if pd_map is None:xyz,count=occupancy(axes,p,s,sl,tissues,h)
+            else:
+                xyz,count,pd=occupancy(axes,p,s,sl,tissues,h,return_pd=True)
+                pd_map[:,:,sl]=pd
             fractions[:,:,:,sl]=count
             total=count.sum(axis=0)
             dom=np.asarray([t["label"] for t in tissues],np.uint8)[count.argmax(axis=0)]
@@ -265,13 +292,14 @@ def acquire(p,h,s=None,progress=lambda x:None):
         for c in range(nc):
             raw[:,c]=0
             for j,tissue in enumerate(tissues):
-                if tissue["pd"]==0 or not np.any(fractions[j]):continue
+                density=fractions[j] if pd_map is None else pd_map
+                if tissue["pd"]==0 or not np.any(density):continue
                 delta=tissue["offset_hz"]-h.uniform_b0_offset_hz
                 if freq_index is None:
                     # Uniform B0: one FFT per tissue/channel for all echoes.
                     freq=float(centers[0])+delta
                     ex=excitation(p,tissue,freq,h.b1_scale if constant_b1 else b1)
-                    base=transform((sens[c]*fractions[j]*ex).astype(np.complex64,copy=False))
+                    base=transform((sens[c]*density*ex).astype(np.complex64,copy=False))
                     for e in range(ne):
                         elapsed=adc_times[e]-p.rf_ms*.5e-3
                         decay=np.exp(-elapsed/tissue["t2star_s"]+2j*np.pi*freq*elapsed).astype(np.complex64)
@@ -283,7 +311,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
                     # the short readout, avoiding artificial long-TE decay.
                     df=post+delta
                     ex=excitation(p,tissue,df,h.b1_scale if constant_b1 else b1)
-                    source=(sens[c]*fractions[j]*ex).astype(np.complex64,copy=False)
+                    source=(sens[c]*density*ex).astype(np.complex64,copy=False)
                     del ex
                     for e,te in enumerate(p.te_ms):
                         elapsed=adc_times[e]-p.rf_ms*.5e-3
@@ -320,7 +348,8 @@ def acquire(p,h,s=None,progress=lambda x:None):
         out.update(adc_time_from_rf_center_s=adc_times,readout_polarity=np.asarray(polarity_list),
             receive_scale_t_per_a=np.array(scale),affine_mm=affine,te_ms=np.asarray(p.te_ms),
             metadata=np.array(json.dumps({"protocol":asdict(p),"hardware":asdict(h),
-            "phantom":asdict(s.phantom),"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
+            "phantom":s.phantom.metadata() if s.phantom.kind=="pd_volume" else asdict(s.phantom),
+            "coverage_warning":t["coverage_warning"],"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
             "frequency_bins_hz":centers.tolist(),
             "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],

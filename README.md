@@ -1,6 +1,6 @@
 # MRI Digital Twin
 
-v0.4 — configurable MRI scanner research prototype: 2D/3D multi-echo GRE, quantitative synthetic phantoms, controlled field errors, shimming, artifacts, and optional CUDA FFT acceleration.
+v0.4.1 — configurable MRI scanner research prototype: 2D/3D multi-echo GRE, quantitative synthetic phantoms, controlled field errors, shimming, artifacts, and optional CUDA FFT acceleration.
 
 ## Start
 
@@ -17,14 +17,14 @@ Core dependencies: NumPy >= 2, SciPy, matplotlib, nibabel, pyvista, pyvistaqt, P
 ## Console
 
 - Startup: 160 mm water sphere with a 70 mm fat-like core, 16 Rx channels, 3 T, 1H, three-echo GRE (TE 10/14/18 ms, TR 24 ms, flip 15°, bipolar readout, 64³, 256 mm FOV).
-- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Only the built-in quantitative presets are currently scannable; arbitrary intensity volumes/meshes remain planning-only. Protocol load/save is separate; existing schema 1 files still load and new saves use schema 2. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
+- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Built-in quantitative presets and explicitly configured H1 relative PD proxies are scannable; other intensity volumes and meshes remain planning-only. Protocol load/save is separate; existing schema 1 files still load and new saves use schema 2. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
 - Planning: 3D bore, phantom, Rx loops, FOV wireframe, sagittal/axial/coronal slices, linked crosshairs, geometric localizer. The localizer preserves prescribed thickness and z centre in 2D.
 - Settings: General/System, Sequence Editor, Routine/Contrast, Resolution/Geometry, Adjustments/Shim, Artifacts/Recon, Simulation/Compute, RF/SAR.
 - Acquired images: echo/plane/slice/channel selection, shared magnitude window, linked voxel values, phase, k-space, selectable Rx magnitude/phase, B0 pre/post shim, relative B1+, tissue labels, mixed fraction and sampling mask. A single-slice acquisition displays axial results only.
 
 ## 2D versus 3D
 
-Set FOV (180,180,2) mm, matrix (128,128,1) for an axial 2D slice at the prescribed z centre. Nz=1 automatically selects 2D; Nz>=2 uses 3D partition encoding. In-plane FOV still must contain the object extent (physical wraparound is not implemented). The z FOV may be smaller than the object in 2D. Nominal scan time TR × Ny × Nz × averages excludes preparation.
+Set FOV (180,180,2) mm, matrix (128,128,1) for an axial 2D slice at the prescribed z centre. Nz=1 automatically selects 2D; Nz>=2 uses 3D partition encoding. Incomplete coverage in encoded dimensions is a nonblocking warning; the user may confirm and scan. The current model crops signal outside the FOV instead of simulating physical wraparound. Empty acquisitions and invalid timing still report errors. The z FOV may be smaller than the object in 2D. Nominal scan time TR × Ny × Nz × averages excludes preparation.
 
 2D timing uses a nominal TBW=4 windowed sinc pulse, slice-selection gradient and rephaser; RF centre, RF carrier offset for slice position, ADC DC timing, gradient amplitude, slew, peak B1 and TR constraints are calculated. RF amplitude and duty-weighted RMS include the nominal envelope. The signal model is an ideal top-hat selective slab integrated via subvoxel tissue fractions, **not** a Bloch-integrated finite RF slice profile: transition bands, slice-select chemical shift displacement, cross-talk, gradient-induced through-slice phase and relaxation during RF are not modelled. 3D uses nonselective rectangular RF and ideal spoiling. No arbitrary pulse sequence import yet.
 
@@ -51,3 +51,9 @@ CPU is default; no new mandatory dependency. In Simulation/Compute choose Auto o
 Select individual products via checkboxes: raw complex k-space [echo,coil,x,y,z] (canonical ascending kx), individual coil images, combined complex/magnitude/phase [echo,x,y,z], multi-echo and individual NIfTI [x,y,z,echo], complex/phase/magnitude Rx maps, tissue labels/fractions, B0 maps (Hz), B1 scale, acquisition mask, mean/RSS magnitude and coherent mean complex/magnitude/phase. Phase is wrapped radians. Coherent echo phase is not a field map. Metadata, affine, ADC timing, readout polarity, echo times and normalization always included. The affine represents voxel centres in scanner mm. Temporary results are cleaned on replacement or normal close. Never commit patient data.
 
 Run `python -m pytest -q`. Tests cover geometry, imports, timing and ADC locations, coil fields, signal evolution, exports, single-slice timing/acquisition, nucleus scaling, phantom labels, shim fit, partial volume, ghosting and k-space mask. Research prototype requiring independent validation; not a validated clinical simulator.
+
+## v0.4.1 NIfTI import and PD proxy
+
+The loader accepts single 3D images, trailing singleton axes and selected frames of 4D images. It preserves the original affine and centers the displayed image. Sheared affine grids are resampled linearly to an orthogonal RAS grid and the change is reported; oblique orthogonal grids retain orientation. If 3D volume rendering raises an error, the planning slices remain available. Complex data are not interpreted as PD.
+
+After loading a real-valued NIfTI, choose planning only or opt into the H1 relative PD proxy. Nonnegative intensities are divided by their global maximum; the normalized image is sampled in scanner coordinates at subvoxel locations. The user supplies uniform T1, T2 and T2* (defaults 1200, 80, 50 ms; illustrative). This is a relative intensity-based model, not an inference of tissue relaxation, susceptibility, fat, or quantitative PD. The image may already contain coil shading and contrast. The normalized PD proxy map can be inspected and exported; metadata records source name, frame, normalization, spatial transform and assumptions. Arbitrary meshes remain planning-only. No absolute calibration or 2H metabolic concentration is inferred.
