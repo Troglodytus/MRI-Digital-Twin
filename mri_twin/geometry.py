@@ -18,13 +18,32 @@ class WaterSphere:
     fat_t2_s: float = 0.065
     fat_t2star_s: float = 0.035
     fat_shift_ppm: float = -3.4
+    kind: str = "sphere"  # or brain: synthetic ellipsoidal head with ventricles
 
     def contains(self, points_m: np.ndarray) -> np.ndarray:
         """Evaluate the ideal water/air boundary at physical positions."""
-        return np.linalg.norm(np.asarray(points_m) - self.center_m, axis=-1) <= self.radius_m
+        return self.tissue_labels(points_m) != 0
 
 
     def tissue_labels(self, points_m: np.ndarray) -> np.ndarray:
+        if self.kind == "brain":
+            # Analytic synthetic anatomy, all distances normalized by outer radius.
+            x,y,z=np.moveaxis((np.asarray(points_m)-self.center_m)/self.radius_m,-1,0)
+            outer=(x/.90)**2+(y/1.0)**2+(z/.96)**2<=1
+            r=np.sqrt((x/.82)**2+(y/.91)**2+(z/.88)**2)
+            theta=np.arctan2(y,x)
+            # Modulated cortical boundary and white-matter core; not a patient atlas.
+            cortex=r<=1+.025*np.cos(11*theta+5*z)+.018*np.sin(17*theta-4*z)
+            white=r<.78+.045*np.cos(9*theta+5*z)+.025*np.sin(15*theta)
+            labels=np.zeros(x.shape,np.uint8); labels[outer]=2
+            labels[outer&cortex]=3; labels[outer&cortex&white]=4
+            # Curved paired lateral ventricles with anterior/posterior horns.
+            cx=.15+.11*y*y+.025*np.sin(7*y)
+            vent=((np.abs(x)-cx)/(.075+.035*np.cos(5*y)))**2+((y-.02)/.43)**2+((z-.09-.10*y)/.13)**2<=1
+            horns=((np.abs(x)-.27)/.10)**2+((y+.32)/.17)**2+((z-.04)/.11)**2<=1
+            third=(x/.045)**2+((y+.05)/.15)**2+((z+.07)/.20)**2<=1
+            labels[outer&cortex&(vent|horns|third)]=1
+            return labels
         distance = np.linalg.norm(np.asarray(points_m) - self.center_m, axis=-1)
         labels = (distance <= self.radius_m).astype(np.uint8)
         if self.inner_radius_m > 0:

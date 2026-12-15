@@ -21,10 +21,40 @@ class Hardware:
     uniform_b0_offset_hz: float = 0.0
     absorption_w_per_ut2: float = 0.0  # zero means no calibration
     absorbing_mass_kg: float = 2.14466
+    nucleus: str = "1H"
+    d2_relative_concentration: float = 1.0
+    # Field errors and manual shim coefficients in ppm at 80 mm reference radius.
+    b0_x_ppm: float = 0.0
+    b0_y_ppm: float = 0.0
+    b0_z_ppm: float = 0.0
+    b0_z2_ppm: float = 0.0
+    b0_xy_ppm: float = 0.0
+    b0_local_ppm: float = 0.0
+    shim_mode: str = "Off"
+    shim_zero_ppm: float = 0.0
+    shim_x_ppm: float = 0.0
+    shim_y_ppm: float = 0.0
+    shim_z_ppm: float = 0.0
+    shim_z2_ppm: float = 0.0
+    shim_xy_ppm: float = 0.0
+    b1_scale: float = 1.0
+    b1_x_pct: float = 0.0
+    supersampling: int = 2
+    field_bins: int = 8
+    ghost_deg: float = 0.0
+    noise_std: float = 0.0
+    seed: int = 42
+    kspace_fraction_pct: float = 100.0
+    apodization: str = "None"
+    fft_backend: str = "CPU"
+
+    @property
+    def gamma_hz_t(self):
+        return 6.536e6 if self.nucleus == "2H" else GAMMA_HZ_T
 
     @property
     def larmor_hz(self):
-        return GAMMA_HZ_T * self.b0_t
+        return self.gamma_hz_t * self.b0_t
 
     @property
     def carrier_hz(self):
@@ -47,6 +77,10 @@ class Protocol:
     spoiler_cycles: float = 2.0
 
     @property
+    def is_2d(self):
+        return self.matrix[2] == 1
+
+    @property
     def voxel_mm(self):
         return tuple(f/n for f,n in zip(self.fov_mm, self.matrix))
 
@@ -56,17 +90,17 @@ class Protocol:
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 1, "sequence": "3D spoiled ME-GRE",
+    Path(path).write_text(json.dumps({"schema": 2, "sequence": "spoiled ME-GRE",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if doc.get("schema") != 1 or doc.get("sequence") != "3D spoiled ME-GRE":
-        raise ValueError("Unsupported sequence file. Expected MRI Digital Twin GRE schema 1.")
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE")):
+        raise ValueError("Unsupported MRI Digital Twin GRE protocol schema.")
     data = doc["protocol"]
     if set(data) != {f.name for f in fields(Protocol)}:
-        raise ValueError("Protocol fields do not match schema 1.")
+        raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
         data[key] = tuple(data[key])
     p = Protocol(**data)
@@ -89,8 +123,8 @@ def validate_parameters(p):
         raise ValueError("Specify 1–16 positive, strictly increasing echo times.")
     if p.tr_ms<=0 or p.rf_ms<=0 or not 0<p.flip_deg<=180 or p.bandwidth_hz_px<=0:
         raise ValueError("Invalid TR, RF duration, flip angle or bandwidth.")
-    if any(f<=0 for f in p.fov_mm) or any(type(n) is not int or n<4 for n in p.matrix):
-        raise ValueError("FOV must be positive and matrix dimensions integers >= 4.")
+    if any(f<=0 for f in p.fov_mm) or any(type(n) is not int or n<4 for n in p.matrix[:2]) or type(p.matrix[2]) is not int or p.matrix[2]<1:
+        raise ValueError("FOV must be positive and matrix x/y >= 4 and z >= 1.")
     if type(p.averages) is not int or p.averages<1 or p.spoiler_cycles<0:
         raise ValueError("Invalid averages or spoiler moment.")
     if p.readout not in ("Bipolar","Monopolar"):
@@ -98,15 +132,20 @@ def validate_parameters(p):
 
 
 def rf_estimate(p,h):
-    """Rectangular hard pulse; B1 is rotating component, not linearly polarized peak."""
-    b1_ut = np.deg2rad(p.flip_deg)/(2*np.pi*GAMMA_HZ_T*p.rf_ms*1e-3)*1e6
+    """Nominal rectangular 3D or windowed sinc 2D RF envelope; B1+ rotating component."""
+    # For 2D, nominal TBW=4 windowed sinc pulse (ideal slab signal model).
+    x=np.linspace(-.5,.5,257)
+    envelope=np.sinc(4*x)*(.54+.46*np.cos(2*np.pi*x)) if p.is_2d else np.ones_like(x)
+    mean_area=np.trapezoid(envelope,x)
+    mean_power=np.trapezoid(envelope**2,x)
+    b1_ut = np.deg2rad(p.flip_deg)/(2*np.pi*h.gamma_hz_t*p.rf_ms*1e-3*mean_area)*1e6
     duty = p.rf_ms/p.tr_ms
-    b1_rms = b1_ut*np.sqrt(duty)
+    b1_rms = b1_ut*np.sqrt(duty*mean_power)
     sar = None
     if h.absorption_w_per_ut2 > 0 and h.absorbing_mass_kg > 0:
         sar = h.absorption_w_per_ut2*b1_rms**2/h.absorbing_mass_kg
     return dict(b1_ut=float(b1_ut), duty=duty, b1_rms_ut=float(b1_rms),
-                sar_w_kg=None if sar is None else float(sar))
+                sar_w_kg=None if sar is None else float(sar), envelope=envelope)
 
 
 def trapezoid(moment, gmax, slew):
@@ -123,14 +162,16 @@ def trapezoid(moment, gmax, slew):
 def timing(p,h):
     """Worst-case phase-encoding timing, continuous (not hardware rasterized).
 
-    Returns piecewise linear waveforms in seconds, T/m. RF is nonselective.
+    Returns piecewise linear waveforms in seconds, T/m. RF is nominally slice-selective for Nz=1, nonselective otherwise.
     Each readout is centred at TE measured from RF centre; ADC on flat top.
     """
     validate_parameters(p)
-    vals = list(asdict(h).values())
+    vals = [v for v in asdict(h).values() if not isinstance(v,str)]
     if not all(math.isfinite(x) for x in vals) or min(h.b0_t,h.gradient_max_mt_m,
         h.slew_max_t_m_s,h.rf_max_ut,h.absorbing_mass_kg)<=0 or h.absorption_w_per_ut2<0:
         raise ValueError("Invalid scanner hardware settings.")
+    if h.nucleus not in ('1H','2H'): raise ValueError('Unsupported nucleus.')
+    gamma=h.gamma_hz_t
     gmax=h.gradient_max_mt_m*1e-3
     slew=h.slew_max_t_m_s
     rf=p.rf_ms*1e-3
@@ -139,20 +180,26 @@ def timing(p,h):
     n=np.array(p.matrix)
     read=1/p.bandwidth_hz_px
     dwell=read/n[0]
-    gx=1/(GAMMA_HZ_T*fov[0]*dwell)
+    gx=1/(gamma*fov[0]*dwell)
+    gz_slice=4/(gamma*rf*fov[2]) if p.is_2d else 0.
+    slice_ramp=gz_slice/slew
+    rf_start=slice_ramp
+    rf_end=rf_start+rf
+    encoding_start=rf_end+slice_ramp
     ramp=gx/slew
     # Exact canonical Cartesian grid: samples at the middle of dwell intervals.
     # Reverse physical ADC order for negative readouts, including even matrices.
     signs=np.array([1 if p.readout=="Monopolar" or i%2==0 else -1 for i in range(len(p.te_ms))])
     dc_index=np.where(signs>0,n[0]//2,n[0]-1-n[0]//2)
-    adc_starts=np.array(p.te_ms)*1e-3+rf/2-(dc_index+.5)*dwell
+    adc_starts=np.array(p.te_ms)*1e-3+rf_start+rf/2-(dc_index+.5)*dwell
     starts=adc_starts-ramp
     ends=adc_starts+read+ramp
     total_area=gx*(read+ramp)
     # First positive readout must start at the negative edge of the sampled grid.
-    first_area=-(n[0]//2)/(GAMMA_HZ_T*fov[0])-gx*(ramp+dwell)/2
+    first_area=-(n[0]//2)/(gamma*fov[0])-gx*(ramp+dwell)/2
     last_area=first_area+total_area if signs[-1]>0 else first_area
     errors=[]
+    if gz_slice>gmax+1e-12: errors.append("Slice-selection gradient exceeds maximum; increase thickness or RF duration.")
     if gx>gmax+1e-12: errors.append("Readout exceeds maximum gradient amplitude.")
     if rf_estimate(p,h)["b1_ut"]>h.rf_max_ut: errors.append("RF pulse exceeds peak B1 limit.")
     waves={"Gx":[],"Gy":[],"Gz":[]}
@@ -162,10 +209,15 @@ def timing(p,h):
         return 2*rt+flat
     def moment(axis,start,area):
         return add(axis,start,*trapezoid(area,gmax,slew))
-    ky=n[1]//2/(GAMMA_HZ_T*fov[1])
-    kz=n[2]//2/(GAMMA_HZ_T*fov[2])
-    pre=max(moment("Gx",rf,first_area),moment("Gy",rf,ky),moment("Gz",rf,kz))
-    if starts[0]<rf+pre-1e-10: errors.append("TE1 too short for RF and encoding gradients.")
+    ky=n[1]//2/(gamma*fov[1])
+    kz=n[2]//2/(gamma*fov[2])
+    if p.is_2d:
+        add("Gz",0.,gz_slice,slice_ramp,rf)
+        z_pre=moment("Gz",encoding_start,-gz_slice*(rf+slice_ramp)/2)
+    else:
+        z_pre=moment("Gz",encoding_start,kz)
+    pre=max(moment("Gx",encoding_start,first_area),moment("Gy",encoding_start,ky),z_pre)
+    if starts[0]<encoding_start+pre-1e-10: errors.append("TE1 too short for RF and encoding gradients.")
     for i,(start,end,sign) in enumerate(zip(starts,ends,signs)):
         add("Gx",float(start),sign*gx,ramp,read)
         if i+1<len(starts):
@@ -175,11 +227,11 @@ def timing(p,h):
             if starts[i+1]<end+needed-1e-10:
                 errors.append(f"Echo spacing {i+1}–{i+2} too short for readout/flyback.")
     last=float(ends[-1])
-    spoiler=p.spoiler_cycles/(GAMMA_HZ_T*(fov[0]/n[0]))
+    spoiler=p.spoiler_cycles/(gamma*(fov[0]/n[0]))
     post=max(moment("Gx",last,-last_area+spoiler),
              moment("Gy",last,-ky),moment("Gz",last,-kz))
     minimum_tr=last+post
     if minimum_tr>tr+1e-10: errors.append("TR too short for final readout, rewinds and spoiler.")
-    return dict(errors=errors,waves=waves,rf_s=rf,adc=[(float(c),float(c+read)) for c in adc_starts],
+    return dict(errors=errors,waves=waves,rf_s=rf,rf_start_s=rf_start,rf_center_s=rf_start+rf/2,slice_gradient_mt_m=gz_slice*1e3,rf_carrier_hz=h.carrier_hz+gamma*gz_slice*p.center_mm[2]*1e-3,adc=[(float(c),float(c+read)) for c in adc_starts],
                 dwell_s=dwell,readout_mt_m=gx*1e3,min_tr_ms=minimum_tr*1e3,
                 rf=rf_estimate(p,h))

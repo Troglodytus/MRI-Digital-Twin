@@ -12,6 +12,7 @@ from scipy.special import ellipk, ellipe
 from scipy.fft import fftn, ifftn, fftshift, ifftshift
 from .geometry import Scanner
 from .protocol import GAMMA_HZ_T, timing
+from .field_model import maps_at, shim_fit
 
 
 def loop_field(points,loop):
@@ -48,9 +49,9 @@ def resource_estimate(p,s):
     n=int(np.prod(p.matrix,dtype=np.int64))
     e=len(p.te_ms); c=s.receive.channels
     # Raw, sensitivities, combined complex, magnitude, phase and tissue labels.
-    disk=n*(8*c*(e+1)+16*e+1)
+    disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1)
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
-    ram=n*100+128*2**20
+    ram=n*160+128*2**20
     return disk,ram
 
 
@@ -59,9 +60,18 @@ def validate_preview(p,h,s):
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
         raise ValueError("Inner sphere must be smaller than outer sphere.")
-    for f,c,pc in zip(p.fov_mm,p.center_mm,s.phantom.center_m):
+    for axis,(f,c,pc) in enumerate(zip(p.fov_mm,p.center_mm,s.phantom.center_m)):
+        if axis==2 and p.is_2d:continue
         if f/2-abs(c-pc*1000)<s.phantom.radius_m*1000:
             raise ValueError("Phantom extends outside FOV; run localizer or enlarge FOV.")
+    if h.supersampling not in (1,2,3,4) or not 2<=h.field_bins<=32:
+        raise ValueError("Supersampling must be 1–4 and field bins 2–32.")
+    if not 0<h.kspace_fraction_pct<=100 or h.noise_std<0 or h.b1_scale<=0 or h.d2_relative_concentration<0:
+        raise ValueError("Invalid acquisition imperfections.")
+    if h.shim_mode not in ("Off","First order","Second order") or h.apodization not in ("None","Hann") or h.fft_backend not in ("CPU","Auto","CUDA"):
+        raise ValueError("Unsupported simulation option.")
+    if p.is_2d and abs(p.center_mm[2]-s.phantom.center_m[2]*1000)>s.phantom.radius_m*1000+p.fov_mm[2]/2:
+        raise ValueError("Slice does not intersect phantom.")
     disk,ram=resource_estimate(p,s)
     free=shutil.disk_usage(tempfile.gettempdir()).free
     if disk+256*2**20>free:
@@ -99,47 +109,111 @@ class Acquisition(dict):
 def tissue_parameters(s,h):
     q=s.phantom
     df=h.uniform_b0_offset_hz-h.carrier_offset_hz
-    tissues=[dict(label=1,name="water",pd=q.proton_density,t1_s=q.t1_s,
+    tissues=[dict(label=1,name="water / CSF",pd=q.proton_density,t1_s=q.t1_s,
                   t2_s=q.t2_s,t2star_s=q.t2_s,offset_hz=df)]
-    if q.inner_radius_m>0:
+    if q.inner_radius_m>0 or q.kind=="brain":
         tissues.append(dict(label=2,name="fat-like",pd=q.fat_proton_density,t1_s=q.fat_t1_s,
                       t2_s=q.fat_t2_s,t2star_s=q.fat_t2star_s,
                       offset_hz=df+q.fat_shift_ppm*1e-6*h.larmor_hz))
+    if q.kind=="brain":
+        tissues.extend([dict(label=3,name="gray matter-like",pd=.82,t1_s=1.35,t2_s=.09,t2star_s=.055,offset_hz=df),
+                        dict(label=4,name="white matter-like",pd=.70,t1_s=.85,t2_s=.075,t2star_s=.040,offset_hz=df)])
+    if h.nucleus=="2H":
+        # Relative aqueous deuterium signal only; not a metabolite spectrum.
+        for tissue in tissues:
+            tissue.update(pd=(0. if tissue["label"]==2 else tissue["pd"]*h.d2_relative_concentration),
+                          t1_s=.350,t2_s=.030,t2star_s=.025,offset_hz=df)
     return tissues
 
 
-def tissue_signal(p,t,time_s):
-    """Instantaneous rotation equivalent hard pulse, ideal spoiled steady state.
-    Effective T2* models unresolved dephasing; no explicit microscopic B0 distribution.
-    """
-    df=t["offset_hz"]
-    angle=np.deg2rad(p.flip_deg)
-    detune=2*np.pi*df*p.rf_ms*1e-3
+def excitation(p,t,df,b1=1.):
+    angle=np.deg2rad(p.flip_deg)*b1
+    # Ideal top-hat slice profile for 2D; the sequence timing has a nominal
+    # sinc pulse. Nonselective 3D uses the detuned rectangular rotation.
+    detune=0. if p.is_2d else 2*np.pi*df*p.rf_ms*1e-3
     theta=np.hypot(angle,detune)
-    ux,uz=angle/theta,detune/theta
+    safe=np.where(theta>0,theta,1.)
+    ux,uz=angle/safe,detune/safe
     rzz=np.cos(theta)+uz**2*(1-np.cos(theta))
-    excitation=ux*np.sin(theta)+1j*ux*uz*(1-np.cos(theta))
+    mxy=ux*np.sin(theta)+1j*ux*uz*(1-np.cos(theta))
     e1=np.exp(-p.tr_ms*1e-3/t["t1_s"])
     mz=(1-e1)/(1-e1*rzz)*t["pd"]
+    return mz*mxy
+
+
+def tissue_signal(p,t,time_s):
     elapsed=np.asarray(time_s)-p.rf_ms*.5e-3
-    return mz*excitation*np.exp(-elapsed/t["t2star_s"]+2j*np.pi*df*elapsed)
+    df=t["offset_hz"]
+    return excitation(p,t,df)*np.exp(-elapsed/t["t2star_s"]+2j*np.pi*df*elapsed)
+
+
+def fft_engine(mode):
+    if mode!="CPU":
+        try:
+            import cupy as cp
+            if cp.cuda.runtime.getDeviceCount()<1:raise RuntimeError("No CUDA device.")
+            cp.zeros(1).sum().get()
+            def transform(a,inverse=False):
+                x=cp.asarray(a)
+                fn=cp.fft.ifftn if inverse else cp.fft.fftn
+                y=cp.fft.fftshift(fn(cp.fft.ifftshift(x)))
+                return cp.asnumpy(y).astype(np.complex64,copy=False)
+            return transform,"CUDA (CuPy FFT)"
+        except Exception as exc:
+            if mode=="CUDA":raise ValueError(f"CUDA FFT unavailable: {exc}") from exc
+    def transform(a,inverse=False):
+        fn=ifftn if inverse else fftn
+        return fftshift(fn(ifftshift(a))).astype(np.complex64,copy=False)
+    return transform,"CPU (SciPy FFT)"
+
+
+def occupancy(axes,p,s,sl,tissues,h):
+    """Subvoxel sample fractions including through-slice integration for Nz=1."""
+    xyz=np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1)
+    k=h.supersampling
+    offsets=(np.arange(k)+.5)/k-.5
+    count=np.zeros((len(tissues),*xyz.shape[:-1]),np.float32)
+    for dx in offsets:
+        for dy in offsets:
+            for dz in offsets:
+                shift=np.asarray([dx,dy,dz])*p.voxel_mm
+                labels=s.phantom.tissue_labels((xyz+shift)*1e-3)
+                for j,t in enumerate(tissues):count[j]+=(labels==t["label"])
+    count/=k**3
+    return xyz,count
 
 
 def acquire(p,h,s=None,progress=lambda x:None):
     s=s or Scanner()
     t=validate_preview(p,h,s)
+    transform,backend=fft_engine(h.fft_backend)
     axes=grid_axes(p)
     shape=tuple(p.matrix); nc=s.receive.channels; ne=len(p.te_ms)
     tissues=tissue_parameters(s,h)
+    fit,shim_stats=shim_fit(p,h,s.phantom)
     out=Acquisition()
     try:
         labels=out.allocate("tissue_labels",shape,np.uint8)
-        # Work in slabs, never construct a full float64 XYZ grid.
+        fractions=out.allocate("tissue_fractions",(len(tissues),*shape),np.float32)
+        pre=out.allocate("b0_pre_hz",shape,np.float32)
+        post=out.allocate("b0_post_hz",shape,np.float32)
+        b1=out.allocate("b1_scale_map",shape,np.float32)
         slab=max(1,min(shape[2],262144//(shape[0]*shape[1])))
+        fmin,fmax=np.inf,-np.inf
         for z in range(0,shape[2],slab):
             sl=slice(z,min(z+slab,shape[2]))
-            xyz=np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1)*1e-3
-            labels[:,:,sl]=s.phantom.tissue_labels(xyz)
+            xyz,count=occupancy(axes,p,s,sl,tissues,h)
+            fractions[:,:,:,sl]=count
+            total=count.sum(axis=0)
+            dom=np.asarray([t["label"] for t in tissues],np.uint8)[count.argmax(axis=0)]
+            labels[:,:,sl]=np.where(total>0,dom,0)
+            a,b,c=maps_at(xyz,h,fit)
+            pre[:,:,sl]=a; post[:,:,sl]=b; b1[:,:,sl]=c
+            if (total>0).any():
+                fmin=min(fmin,float(b[total>0].min())); fmax=max(fmax,float(b[total>0].max()))
+        if not np.isfinite(fmin):raise ValueError("No tissue sampled in FOV; adjust slice position or resolution.")
+        centers=np.linspace(fmin,fmax,h.field_bins) if fmax-fmin>1e-5 else np.array([fmin])
+        freq_index=None if len(centers)==1 else np.clip((post-fmin)/(centers[1]-centers[0]),0,len(centers)-1)
         sens=out.allocate("receive_sensitivity",(nc,*shape),np.complex64)
         scale=0.
         for i,loop in enumerate(s.receive.loops()):
@@ -147,7 +221,6 @@ def acquire(p,h,s=None,progress=lambda x:None):
                 sl=slice(z,min(z+slab,shape[2]))
                 xyz=np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1)*1e-3
                 mask=labels[:,:,sl]!=0
-                # Full FOV map except an exclusion tube around the singular ideal filament.
                 r=xyz.reshape(-1,3)-np.asarray(loop.center_m)
                 axial=r@np.asarray(loop.normal)
                 radial=np.linalg.norm(r-axial[:,None]*np.asarray(loop.normal),axis=1)
@@ -162,8 +235,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
         if scale<=0:raise ValueError("No nonzero receive field inside FOV.")
         denom=np.zeros(shape,np.float32)
         for c in range(nc):
-            sens[c]/=scale
-            denom+=np.abs(sens[c])**2
+            sens[c]/=scale; denom+=np.abs(sens[c])**2
         sens.flush()
         raw=out.allocate("kspace",(ne,nc,*shape),np.complex64)
         combined=out.allocate("complex_image",(ne,*shape),np.complex64)
@@ -174,20 +246,66 @@ def acquire(p,h,s=None,progress=lambda x:None):
             polarity=-1 if p.readout=="Bipolar" and e%2 else 1
             adc_times[e]=te*1e-3+polarity*(np.arange(shape[0])-shape[0]//2)*t["dwell_s"]
             polarity_list.append(polarity)
-        weights=[[tissue_signal(p,tissue,adc_times[e]).astype(np.complex64) for e in range(ne)] for tissue in tissues]
-        # One coil and one tissue transform at a time; accumulate their complex
-        # signals before reconstruction. Distinct chemical shifts during ADC
-        # yield readout displacement with opposite sign on bipolar echoes.
+        # Rectangular central support models retrospective finite k-space
+        # truncation; apodization is reconstruction-only, not written to raw.
+        masks=[]; windows=[]
+        for n in shape:
+            width=max(1,int(round(n*h.kspace_fraction_pct/100)))
+            m=np.zeros(n,bool); start=n//2-width//2; m[start:start+width]=True; masks.append(m)
+            windows.append(np.hanning(n).astype(np.float32) if h.apodization=="Hann" and n>2 else np.ones(n,np.float32))
+        mask=masks[0][:,None,None]&masks[1][None,:,None]&masks[2][None,None,:]
+        out.allocate("acquired_mask",shape,np.uint8)[:]=mask
+        window=windows[0][:,None,None]*windows[1][None,:,None]*windows[2][None,None,:]
+        ghost=np.exp(1j*np.deg2rad(h.ghost_deg)/2*((-1.)**np.arange(shape[1]))).astype(np.complex64)
+        rng=np.random.default_rng(h.seed)
+        sigma=h.noise_std*np.sqrt(np.prod(shape)/p.averages)
+        constant_b1=h.b1_x_pct==0
+        # Frequency interpolation between neighbouring bins; captures B0-dependent
+        # RF response, echo phase, and readout distortion without per-spin ADC loops.
         for c in range(nc):
+            raw[:,c]=0
             for j,tissue in enumerate(tissues):
-                base=fftshift(fftn(ifftshift(sens[c]*(labels==tissue["label"]))))
-                for e in range(ne):
-                    contribution=base*weights[j][e][:,None,None]
-                    if j==0:raw[e,c]=contribution
-                    else:raw[e,c]+=contribution
-                del base,contribution
+                if tissue["pd"]==0 or not np.any(fractions[j]):continue
+                delta=tissue["offset_hz"]-h.uniform_b0_offset_hz
+                if freq_index is None:
+                    # Uniform B0: one FFT per tissue/channel for all echoes.
+                    freq=float(centers[0])+delta
+                    ex=excitation(p,tissue,freq,h.b1_scale if constant_b1 else b1)
+                    base=transform((sens[c]*fractions[j]*ex).astype(np.complex64,copy=False))
+                    for e in range(ne):
+                        elapsed=adc_times[e]-p.rf_ms*.5e-3
+                        decay=np.exp(-elapsed/tissue["t2star_s"]+2j*np.pi*freq*elapsed).astype(np.complex64)
+                        raw[e,c]+=base*decay[:,None,None]
+                    del base
+                else:
+                    # Evaluate excitation and echo-centre phase at the actual
+                    # voxel frequency. Bin interpolation is used ONLY during
+                    # the short readout, avoiding artificial long-TE decay.
+                    df=post+delta
+                    ex=excitation(p,tissue,df,h.b1_scale if constant_b1 else b1)
+                    source=(sens[c]*fractions[j]*ex).astype(np.complex64,copy=False)
+                    del ex
+                    for e,te in enumerate(p.te_ms):
+                        elapsed=adc_times[e]-p.rf_ms*.5e-3
+                        center_elapsed=te*1e-3-p.rf_ms*.5e-3
+                        src=source*np.exp(2j*np.pi*df*center_elapsed).astype(np.complex64)
+                        for k,center in enumerate(centers):
+                            weight=np.maximum(0.,1-np.abs(freq_index-k))
+                            freq=float(center)+delta
+                            base=transform(src*weight)
+                            decay=np.exp(-elapsed/tissue["t2star_s"]+
+                                2j*np.pi*freq*(adc_times[e]-te*1e-3)).astype(np.complex64)
+                            raw[e,c]+=base*decay[:,None,None]
+                            del base,weight
+                        del src
+                    del source,df
             for e in range(ne):
-                image=fftshift(ifftn(ifftshift(raw[e,c])))
+                k=raw[e,c]
+                k*=ghost[None,:,None]
+                if sigma:
+                    k+=sigma*(rng.standard_normal(shape,dtype=np.float32)+1j*rng.standard_normal(shape,dtype=np.float32))
+                k[~mask]=0
+                image=transform(k*window,inverse=True)
                 combined[e]+=np.conj(sens[c])*image
                 del image
             progress(30+int(60*(c+1)/nc))
@@ -202,11 +320,17 @@ def acquire(p,h,s=None,progress=lambda x:None):
         out.update(adc_time_from_rf_center_s=adc_times,readout_polarity=np.asarray(polarity_list),
             receive_scale_t_per_a=np.array(scale),affine_mm=affine,te_ms=np.asarray(p.te_ms),
             metadata=np.array(json.dumps({"protocol":asdict(p),"hardware":asdict(h),
-            "phantom":asdict(s.phantom),"tissues":tissues,
-            "model":"ideal spoiled GRE; single fat peak; empirical T2star; magnetostatic receive; normalized arbitrary units; no noise; canonical kx order",
-            "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT",
+            "phantom":asdict(s.phantom),"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
+            "frequency_bins_hz":centers.tolist(),
+            "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if len(centers)>1 else 0.,
+            "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
+            "model":"ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive",
+            "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT; fractions tissue,x,y,z",
             "receive_map":"shared maximum within object; excluded within 1.2 mm of ideal filament; no loading",
-            "phase":"Mplus=Mx+iMy; positive phase for positive frequency offset"})))
+            "phase":"Mplus=Mx+iMy; positive phase for positive frequency offset",
+            "noise":"complex Gaussian; std per real/imag component in image-equivalent single-coil arbitrary units",
+            "truncation":"retrospective central Cartesian support; scan time unchanged; Hann reconstruction only",
+            "d2":"relative aqueous tracer concentration only; no metabolic spectrum or absolute nuclear sensitivity"})))
         for a in out.values():
             if isinstance(a,np.memmap):a.flush()
         progress(100)
