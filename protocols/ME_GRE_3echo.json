@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "sequence": "3D spoiled ME-GRE",
+  "protocol": {
+    "name": "3D ME-GRE",
+    "tr_ms": 24,
+    "te_ms": [
+      10,
+      14,
+      18
+    ],
+    "flip_deg": 15,
+    "rf_ms": 1,
+    "bandwidth_hz_px": 500,
+    "fov_mm": [
+      256,
+      256,
+      256
+    ],
+    "matrix": [
+      64,
+      64,
+      64
+    ],
+    "center_mm": [
+      0,
+      0,
+      0
+    ],
+    "averages": 1,
+    "readout": "Bipolar",
+    "spoiler_cycles": 2
+  }
+}

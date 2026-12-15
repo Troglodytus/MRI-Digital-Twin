@@ -1,2 +1,2 @@
-"""MRI Digital Twin: scanner geometry and visualization."""
-__version__ = "0.1.0"
+"""MRI Digital Twin research simulator."""
+__version__ = "0.2.0"

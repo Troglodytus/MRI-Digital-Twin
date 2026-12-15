@@ -1,278 +1,553 @@
-"""Local Qt/VTK desktop geometry viewer. No signal simulation yet."""
+"""Scanner console: planning, protocol editing and reference GRE preview."""
 import sys
+from dataclasses import fields
+from pathlib import Path
 import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 from qtpy import QtCore, QtWidgets
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.patches import Rectangle
+from scipy.ndimage import map_coordinates
 
 from .geometry import Scanner
 from .importers import load_mesh, load_nifti
+from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
+from .preview import acquire, save_result, validate_preview
+
+
+BG="#111923"
+FG="#d7e4f0"
+ACC="#55d5e9"
+STYLE="""
+QMainWindow,QWidget { background:#18232e; color:#d7e4f0; font-size:12px; }
+QGroupBox { border:1px solid #465765; border-radius:4px; margin-top:12px; padding-top:7px; }
+QGroupBox::title { subcontrol-origin:margin; left:8px; padding:0 3px; color:#90c9e6; }
+QPushButton { background:#2e4253; border:1px solid #526b80; border-radius:4px; padding:6px; }
+QPushButton:hover { background:#406079; }
+QPushButton:disabled { color:#71808a; background:#24313c; }
+QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox { background:#101923; border:1px solid #455a6b; padding:3px; }
+QTabBar::tab { background:#263746; padding:7px 12px; border:1px solid #465765; }
+QTabBar::tab:selected { background:#3a596e; color:white; }
+QTabWidget::pane { border:1px solid #465765; }
+QHeaderView::section { background:#304252; }
+QProgressBar { border:1px solid #526b80; text-align:center; }
+QProgressBar::chunk { background:#308caa; }
+"""
+
+
+def canvas():
+    fig=Figure(figsize=(3,2),facecolor=BG,layout="constrained")
+    return fig, FigureCanvasQTAgg(fig)
+
+
+def style_axis(ax,title):
+    ax.set_facecolor(BG); ax.set_title(title,color=FG,fontsize=9,loc="left")
+    ax.tick_params(colors="#9fb4c5",labelsize=7)
+    for spine in ax.spines.values(): spine.set_color("#536779")
+
+
+def button(layout,label,fn):
+    b=QtWidgets.QPushButton(label); b.clicked.connect(fn); layout.addWidget(b)
+    return b
+
+
+def spin(lo,hi,value,step=1,decimals=2):
+    w=QtWidgets.QDoubleSpinBox(); w.setDecimals(decimals); w.setRange(lo,hi)
+    w.setSingleStep(step); w.setValue(value); w.setKeyboardTracking(False)
+    return w
+
+
+def integer(lo,hi,value):
+    w=QtWidgets.QSpinBox(); w.setRange(lo,hi); w.setValue(value); w.setKeyboardTracking(False)
+    return w
+
+
+def scroll(widget):
+    s=QtWidgets.QScrollArea(); s.setWidgetResizable(True); s.setWidget(widget)
+    s.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    return s
+
+
+def shell_mesh(inner,outer,length):
+    """Annular open-bore cylinder, no end caps across bore."""
+    theta=np.arange(128)*2*np.pi/128
+    rings=[np.column_stack((r*np.cos(theta),r*np.sin(theta),np.full(128,z)))
+           for r,z in [(inner,-length/2),(inner,length/2),(outer,-length/2),(outer,length/2)]]
+    faces=[]
+    for a,b in [(0,1),(3,2),(2,0),(1,3)]:
+        for i in range(128):
+            j=(i+1)%128
+            faces.extend([4,a*128+i,a*128+j,b*128+j,b*128+i])
+    return pv.PolyData(np.concatenate(rings),np.asarray(faces))
+
+
+class ScanThread(QtCore.QThread):
+    progress=QtCore.Signal(int)
+    completed=QtCore.Signal(object)
+    failed=QtCore.Signal(str)
+
+    def __init__(self,p,h,s,parent=None):
+        super().__init__(parent); self.p=p; self.h=h; self.s=s
+
+    def run(self):
+        try: self.completed.emit(acquire(self.p,self.h,self.s,self.progress.emit))
+        except Exception as exc: self.failed.emit(str(exc))
 
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.scanner = Scanner()
-        self.imported = None
-        self.import_actor = None
-        self.setWindowTitle("MRI Digital Twin | Geometry Studio")
-        self.resize(1250, 820)
-        root = QtWidgets.QWidget()
-        self.setCentralWidget(root)
-        layout = QtWidgets.QHBoxLayout(root)
-        panel = QtWidgets.QWidget()
-        panel.setFixedWidth(290)
-        controls = QtWidgets.QVBoxLayout(panel)
-        layout.addWidget(panel)
-        self.plotter = QtInteractor(root)
-        layout.addWidget(self.plotter.interactor, 1)
-        self.plotter.set_background("#111925", top="#26364a")
-        self.plotter.add_axes()
-        self._build_scene()
-
-        title = QtWidgets.QLabel("<h2>MRI Digital Twin</h2><b>Geometry studio · v0.1</b>")
-        controls.addWidget(title)
-        s = self.scanner
-        summary = QtWidgets.QLabel(
-            f"B0: {s.b0_t:g} T (+z)\n"
-            f"Larmor: {s.larmor_mhz:.3f} MHz\n"
-            f"Bore diameter: {2*s.bore_radius_m*1000:.0f} mm\n"
-            f"Water sphere: Ø {2*s.phantom.radius_m*1000:.0f} mm\n"
-            f"Receive array: {s.receive.channels} channels\n"
-            f"Ring diameter: {2*s.receive.ring_radius_m*1000:.0f} mm\n"
-            f"Loop diameter: {2*s.receive.loop_radius_m*1000:.0f} mm")
-        summary.setWordWrap(True)
-        controls.addWidget(summary)
-
-        group = QtWidgets.QGroupBox("Scene visibility")
-        g = QtWidgets.QVBoxLayout(group)
-        self.bore_check = self._check(g, "Scanner bore (schematic)", True, self._bore_visible)
-        self.coil_check = self._check(g, "Receive loops", True, self._coils_visible)
-        self.label_check = self._check(g, "Channel labels", False, self._labels_visible)
-        self.phantom_check = self._check(g, "Phantom", True, self._phantom_visible)
-        controls.addWidget(group)
-
-        group = QtWidgets.QGroupBox("Receive channel")
-        g = QtWidgets.QVBoxLayout(group)
-        self.channel = QtWidgets.QComboBox()
-        self.channel.addItem("All channels")
-        for loop in s.receive.loops():
-            self.channel.addItem(f"Channel {loop.channel:02d}")
-        self.channel.currentIndexChanged.connect(self._select_channel)
+        self.scanner=Scanner(); self.imported=None; self.import_actor=None
+        self.result=None; self.worker=None; self._busy=True
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.2")
+        self.resize(1550,950); self.setStyleSheet(STYLE)
+        root=QtWidgets.QWidget(); self.setCentralWidget(root)
+        row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
+        self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
+        sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.2"))
+        self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
+        group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
+        button(g,"Load NIfTI volume…",self._import_nifti)
+        button(g,"Load 3D mesh…",self._import_mesh)
+        button(g,"Restore water sphere",self._restore_sphere)
+        self.model_info=QtWidgets.QLabel("Water sphere · Ø 160 mm"); self.model_info.setWordWrap(True)
+        g.addWidget(self.model_info); side.addWidget(group)
+        group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
+        button(g,"Load sequence…",self._load_protocol)
+        button(g,"Save sequence…",self._save_protocol)
+        button(g,"Default 3-echo GRE",lambda: self._apply_protocol(Protocol()))
+        side.addWidget(group)
+        group=QtWidgets.QGroupBox("3D display"); g=QtWidgets.QVBoxLayout(group)
+        self.bore_check=QtWidgets.QCheckBox("Scanner bore"); self.bore_check.setChecked(True); g.addWidget(self.bore_check)
+        self.coil_check=QtWidgets.QCheckBox("Receive array"); self.coil_check.setChecked(True); g.addWidget(self.coil_check)
+        self.label_check=QtWidgets.QCheckBox("Channel labels"); g.addWidget(self.label_check)
+        self.fov_check=QtWidgets.QCheckBox("FOV volume"); self.fov_check.setChecked(True); g.addWidget(self.fov_check)
+        self.channel=QtWidgets.QComboBox(); self.channel.addItems(["All channels"]+[f"Rx {i:02}" for i in range(1,17)])
         g.addWidget(self.channel)
-        self.channel_info = QtWidgets.QLabel("16 tangential receive loops.")
-        self.channel_info.setWordWrap(True)
-        g.addWidget(self.channel_info)
-        controls.addWidget(group)
+        g.addWidget(QtWidgets.QLabel("Phantom opacity"))
+        self.opacity=QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal); self.opacity.setRange(5,100); self.opacity.setValue(45)
+        g.addWidget(self.opacity); button(g,"Reset 3D camera",self._reset_camera)
+        side.addWidget(group)
+        group=QtWidgets.QGroupBox("Prescan / acquisition"); g=QtWidgets.QVBoxLayout(group)
+        self.localizer_button=button(g,"Run localizer / Auto FOV",self._localizer)
+        self.scan_button=button(g,"SCAN  ▶",self._scan)
+        self.scan_button.setStyleSheet("background:#186f7e;font-weight:bold;font-size:16px;padding:12px;")
+        self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
+        self.export_button=button(g,"Export acquisition (.npz)…",self._export); self.export_button.setEnabled(False)
+        side.addWidget(group)
+        self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
+        side.addStretch()
 
-        group = QtWidgets.QGroupBox("Phantom / model")
-        g = QtWidgets.QVBoxLayout(group)
-        for label, slot in [
-            ("Import 3D mesh…", self._import_mesh),
-            ("Import NIfTI volume…", self._import_nifti),
-            ("Restore water sphere", self._restore_sphere),
-        ]:
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(slot)
-            g.addWidget(button)
-        self.model_info = QtWidgets.QLabel("Water sphere at scanner isocentre.\nT1 = 3 s; T2 = 2 s (illustrative).")
-        self.model_info.setWordWrap(True)
-        g.addWidget(self.model_info)
-        g.addWidget(QtWidgets.QLabel("Surface / volume opacity"))
-        self.opacity = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.opacity.setRange(5, 100)
-        self.opacity.setValue(45)
-        self.opacity.valueChanged.connect(self._set_opacity)
-        g.addWidget(self.opacity)
-        controls.addWidget(group)
+        self.split=QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical); row.addWidget(self.split,1)
+        self.visual=QtWidgets.QTabWidget(); self.split.addWidget(self.visual)
+        plan=QtWidgets.QWidget(); grid=QtWidgets.QGridLayout(plan); grid.setSpacing(4); grid.setContentsMargins(3,3,3,3)
+        view3d=QtWidgets.QWidget(); v3=QtWidgets.QVBoxLayout(view3d); v3.setContentsMargins(0,0,0,0)
+        v3.addWidget(QtWidgets.QLabel("  3D scanner / phantom / receive array"))
+        self.plotter=QtInteractor(view3d); v3.addWidget(self.plotter.interactor,1)
+        grid.addWidget(view3d,0,0)
+        self.planning={}
+        for title,axis,pos in [("Sagittal",0,(0,1)),("Axial",2,(1,0)),("Coronal / frontal",1,(1,1))]:
+            pane=QtWidgets.QWidget(); lay=QtWidgets.QVBoxLayout(pane); lay.setContentsMargins(0,0,0,0)
+            fig,cv=canvas(); lay.addWidget(cv,1)
+            line=QtWidgets.QHBoxLayout(); line.addWidget(QtWidgets.QLabel("Slice position (mm)"))
+            w=spin(-1000,1000,0,2,1); line.addWidget(w); lay.addLayout(line)
+            self.planning[axis]=(title,fig,cv,w); w.valueChanged.connect(self._refresh_views)
+            grid.addWidget(pane,*pos)
+        for i in (0,1): grid.setRowStretch(i,1); grid.setColumnStretch(i,1)
+        self.visual.addTab(plan,"Planning / Localizer")
+        results=QtWidgets.QWidget(); rl=QtWidgets.QVBoxLayout(results)
+        toolbar=QtWidgets.QHBoxLayout(); rl.addLayout(toolbar)
+        toolbar.addWidget(QtWidgets.QLabel("Echo")); self.echo=QtWidgets.QComboBox(); toolbar.addWidget(self.echo)
+        toolbar.addWidget(QtWidgets.QLabel("Axial slice")); self.result_slice=integer(0,0,0); toolbar.addWidget(self.result_slice)
+        toolbar.addWidget(QtWidgets.QLabel("Rx channel (k-space)")); self.result_coil=integer(1,16,1); toolbar.addWidget(self.result_coil)
+        toolbar.addStretch()
+        self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
+        self.visual.addTab(results,"Acquired images / k-space")
+        for w in (self.echo,self.result_slice,self.result_coil):
+            (w.currentIndexChanged if w is self.echo else w.valueChanged).connect(self._draw_result)
+        self._draw_result()
 
-        group = QtWidgets.QGroupBox("Camera")
-        g = QtWidgets.QVBoxLayout(group)
-        for label, slot in [
-            ("Perspective / reset", self._reset_camera),
-            ("Axial (XY)", lambda: self.plotter.view_xy()),
-            ("Coronal (XZ)", lambda: self.plotter.view_xz()),
-            ("Sagittal (YZ)", lambda: self.plotter.view_yz()),
-        ]:
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(slot)
-            g.addWidget(button)
-        controls.addWidget(group)
-        controls.addStretch()
-        note = QtWidgets.QLabel("Coordinates: mm. Geometry only — no computed B1, B0 perturbations or MRI signals.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #687485;")
-        controls.addWidget(note)
-        self.statusBar().showMessage("Left drag: rotate | scroll: zoom | middle drag: pan")
+        lower=QtWidgets.QWidget(); ll=QtWidgets.QVBoxLayout(lower); ll.setContentsMargins(0,0,0,0)
+        self.settings=QtWidgets.QTabWidget(); ll.addWidget(self.settings,1)
+        self.hwidgets={}; self.pwidgets={}
+        hw=self._form_tab("General / System")
+        self._add(hw,self.hwidgets,"b0_t","B0 (T)",spin(.05,20,3,.1,3))
+        hw.addRow("Nucleus",QtWidgets.QLabel("¹H (water)"))
+        self.freq=QtWidgets.QLabel(); hw.addRow("Larmor / RF carrier",self.freq)
+        self._add(hw,self.hwidgets,"carrier_offset_hz","RF centre offset (Hz)",spin(-100000,100000,0,10,1))
+        self._add(hw,self.hwidgets,"uniform_b0_offset_hz","Uniform B0 offset (Hz)",spin(-100000,100000,0,10,1))
+        self._add(hw,self.hwidgets,"gradient_max_mt_m","Max gradient per axis (mT/m)",spin(1,300,80,5))
+        self._add(hw,self.hwidgets,"slew_max_t_m_s","Max slew per axis (T/m/s)",spin(1,1000,200,10))
+        self._add(hw,self.hwidgets,"rf_max_ut","Peak RF B1 limit (µT)",spin(.1,1000,20,1))
+        hw.addRow("Hardware",QtWidgets.QLabel("Ideal nonselective Tx · 16 Rx loops · fixed bore"))
+
+        seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
+        sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
+        sl.addWidget(sw,1)
+        self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
+        self._add(sf,self.pwidgets,"te_ms","Echo times (ms, comma-separated)",QtWidgets.QLineEdit())
+        self._add(sf,self.pwidgets,"rf_ms","Rectangular RF duration (ms)",spin(.02,20,1,.1,3))
+        polarity=QtWidgets.QComboBox(); polarity.addItems(["Bipolar","Monopolar"])
+        self._add(sf,self.pwidgets,"readout","Readout train",polarity)
+        self._add(sf,self.pwidgets,"spoiler_cycles","Spoiler (cycles / readout voxel)",spin(0,20,2,.5))
+        sf.addRow("RF spoiling",QtWidgets.QLabel("Ideal complete spoiling (preview)"))
+        self.seq_fig,self.seq_canvas=canvas(); sl.addWidget(self.seq_canvas,2)
+        self.settings.addTab(seq,"Sequence Editor")
+
+        routine=self._form_tab("Routine / Contrast")
+        self._add(routine,self.pwidgets,"tr_ms","TR (ms)",spin(.1,10000,24,1,3))
+        self._add(routine,self.pwidgets,"flip_deg","Flip angle (°)",spin(.1,180,15,1))
+        self._add(routine,self.pwidgets,"bandwidth_hz_px","Receiver bandwidth (Hz/pixel)",spin(10,10000,500,50))
+        self._add(routine,self.pwidgets,"averages","Averages (noise-free preview)",integer(1,64,1))
+        routine.addRow("Acquisition",QtWidgets.QLabel("3D Cartesian · x read · y phase · z partition"))
+        routine.addRow("Acceleration",QtWidgets.QLabel("R = 1 (parallel imaging pending)"))
+        self.scan_time=QtWidgets.QLabel(); routine.addRow("Nominal scan time",self.scan_time)
+
+        res=self._form_tab("Resolution / Geometry")
+        for name,label,defaults,limits in [("fov_mm","FOV (x/y/z, mm)",(256,256,256),(5,1000)),
+            ("matrix","Matrix (x/y/z)",(64,64,64),(4,256)),
+            ("center_mm","FOV centre (x/y/z, mm)",(0,0,0),(-1000,1000))]:
+            w=QtWidgets.QWidget(); horizontal=QtWidgets.QHBoxLayout(w); horizontal.setContentsMargins(0,0,0,0)
+            ws=[]
+            for x in defaults:
+                a=integer(*limits,x) if name=="matrix" else spin(*limits,x,5,1)
+                horizontal.addWidget(a); a.valueChanged.connect(self._settings_changed); ws.append(a)
+            self.pwidgets[name]=ws; res.addRow(label,w)
+        self.resolution=QtWidgets.QLabel(); res.addRow("Voxel size (mm)",self.resolution)
+        self.margin=spin(0,100,20,5,1); res.addRow("Localizer margin per side (mm)",self.margin)
+        res.addRow("Orientation",QtWidgets.QLabel("Scanner axes aligned (oblique planning pending)"))
+
+        sar=self._form_tab("RF / SAR")
+        self._add(sar,self.hwidgets,"absorption_w_per_ut2","Absorbed RF calibration (W/µT²)",spin(0,100000,0,.1,5))
+        self._add(sar,self.hwidgets,"absorbing_mass_kg","Absorbing mass (kg)",spin(.001,300,2.14466,.1,5))
+        self.sar_info=QtWidgets.QLabel(); self.sar_info.setWordWrap(True); sar.addRow("RF / SAR calculation",self.sar_info)
+        warning=QtWidgets.QLabel("Enter an independently determined sample-absorbed power coefficient for the current B0, coil and load. Zero = uncalibrated. No local 10 g SAR or clinical safety assessment.")
+        warning.setWordWrap(True); sar.addRow(warning)
+        self.validation=QtWidgets.QLabel(); self.validation.setWordWrap(True); ll.addWidget(self.validation)
+        self.split.addWidget(lower); self.split.setStretchFactor(0,2); self.split.setStretchFactor(1,1)
+        self.split.setSizes([620,310])
+
+        self._build_scene()
+        self.bore_check.toggled.connect(self._visibility); self.coil_check.toggled.connect(self._visibility)
+        self.label_check.toggled.connect(self._visibility); self.fov_check.toggled.connect(self._visibility)
+        self.channel.currentIndexChanged.connect(self._visibility); self.opacity.valueChanged.connect(self._visibility)
+        self._busy=False
+        self._apply_protocol(Protocol())
         self._reset_camera()
+        self.statusBar().showMessage("Localizer is geometric; scan is a water-only ideal GRE reference preview.")
 
-    @staticmethod
-    def _check(layout, label, checked, slot):
-        box = QtWidgets.QCheckBox(label)
-        box.setChecked(checked)
-        box.toggled.connect(slot)
-        layout.addWidget(box)
-        return box
+    def _form_tab(self,title):
+        w=QtWidgets.QWidget(); f=QtWidgets.QFormLayout(w); f.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self.settings.addTab(scroll(w),title); return f
+
+    def _add(self,form,store,name,label,w):
+        store[name]=w; form.addRow(label,w)
+        if isinstance(w,QtWidgets.QLineEdit): w.editingFinished.connect(self._settings_changed)
+        elif isinstance(w,QtWidgets.QComboBox): w.currentIndexChanged.connect(self._settings_changed)
+        else: w.valueChanged.connect(self._settings_changed)
+
+    def _hardware(self): return Hardware(**{k:w.value() for k,w in self.hwidgets.items()})
+
+    def _protocol(self):
+        d={}
+        for k,w in self.pwidgets.items():
+            if isinstance(w,list): d[k]=tuple(a.value() for a in w)
+            elif k=="te_ms": d[k]=tuple(float(x.strip()) for x in w.text().split(","))
+            elif isinstance(w,QtWidgets.QLineEdit): d[k]=w.text()
+            elif isinstance(w,QtWidgets.QComboBox): d[k]=w.currentText()
+            else: d[k]=w.value()
+        return Protocol(**d)
+
+    def _apply_protocol(self,p):
+        # Reject settings outside the editor's range instead of silently clipping.
+        for f in fields(p):
+            k=f.name; w=self.pwidgets[k]; v=getattr(p,k)
+            for a,x in zip(w,v) if isinstance(w,list) else [(w,v)]:
+                if isinstance(a,(QtWidgets.QSpinBox,QtWidgets.QDoubleSpinBox)) and not a.minimum()<=x<=a.maximum():
+                    raise ValueError(f"{k} is outside console range.")
+        self._busy=True
+        try:
+            for f in fields(p):
+                k=f.name; w=self.pwidgets[k]; v=getattr(p,k)
+                if isinstance(w,list):
+                    for a,x in zip(w,v): a.setValue(x)
+                elif k=="te_ms": w.setText(", ".join(f"{x:g}" for x in v))
+                elif isinstance(w,QtWidgets.QLineEdit): w.setText(v)
+                elif isinstance(w,QtWidgets.QComboBox): w.setCurrentText(v)
+                else: w.setValue(v)
+        finally: self._busy=False
+        self._settings_changed()
+
+    def _settings_changed(self,*args):
+        if self._busy:return
+        try:
+            p,h=self._protocol(),self._hardware(); t=timing(p,h)
+            self.info.setText(f"{h.b0_t:g} T · ¹H · 16 Rx\n{p.name}\n{len(p.te_ms)} echo(es)")
+            self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {h.carrier_hz/1e6:.6f} MHz")
+            self.scan_time.setText(f"{p.scan_time_s:.1f} s (excludes preparation)")
+            self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
+            r=t["rf"]
+            sar="Unavailable (no absorption calibration)" if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
+            self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
+            message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
+            self.validation.setText(message); self.validation.setStyleSheet("color:"+("#ffae91" if t["errors"] else "#85d4ba"))
+            self._draw_sequence(p,t); self._update_fov(p); self._refresh_views()
+        except Exception as exc:
+            self.validation.setText(str(exc)); self.validation.setStyleSheet("color:#ffae91")
+
+    def _draw_sequence(self,p,t):
+        self.seq_fig.clear(); axs=self.seq_fig.subplots(5,1,sharex=True)
+        for a,label in zip(axs,["RF","Gx","Gy","Gz","ADC"]):
+            a.set_facecolor(BG); a.tick_params(colors=FG,labelsize=7)
+            a.set_ylabel(label,color=FG,fontsize=8,rotation=0,labelpad=13)
+            for sp in a.spines.values():sp.set_color("#354553")
+            a.axhline(0,color="#536779",lw=.6)
+        axs[0].plot([0,0,t["rf_s"]*1000,t["rf_s"]*1000],[0,t["rf"]["b1_ut"],t["rf"]["b1_ut"],0],color="#c5a6fa")
+        for a,k in zip(axs[1:4],["Gx","Gy","Gz"]):
+            for start,rise,fall,end,peak in t["waves"][k]:
+                a.plot(np.array([start,rise,fall,end])*1000,[0,peak*1000,peak*1000,0],color=ACC)
+        for start,end in t["adc"]:
+            axs[4].fill_between([start*1000,end*1000],[1,1],color="#72dba9")
+        for te in p.te_ms:
+            for a in axs:a.axvline(te+p.rf_ms/2,color="#9baabc",ls=":",lw=.6)
+        axs[-1].set_xlabel("Time from RF start (ms)",color=FG,fontsize=8)
+        axs[-1].set_xlim(0,max(p.tr_ms,t["min_tr_ms"])*1.03)
+        self.seq_canvas.draw_idle()
 
     def _build_scene(self):
-        p, s = self.plotter, self.scanner
-        bore = pv.Cylinder(center=(0, 0, 0), direction=(0, 0, 1),
-                           radius=s.bore_radius_m*1000, height=s.display_bore_length_m*1000,
-                           resolution=120, capping=False)
-        self.bore_actor = p.add_mesh(bore, color="#a6b8ce", opacity=0.10,
-                                     smooth_shading=True, name="bore")
-        # A visible outline marks the two ends of the schematic bore.
-        self.bore_edges = []
-        for z in (-s.display_bore_length_m*500, s.display_bore_length_m*500):
-            t = np.linspace(0, 2*np.pi, 129)
-            r = s.bore_radius_m*1000
-            points = np.column_stack((r*np.cos(t), r*np.sin(t), np.full_like(t, z)))
-            self.bore_edges.append(p.add_mesh(pv.lines_from_points(points),
-                                             color="#8699ad", opacity=.4, line_width=2))
-        sphere = pv.Sphere(radius=s.phantom.radius_m*1000,
-                           center=np.asarray(s.phantom.center_m)*1000,
-                           theta_resolution=72, phi_resolution=72)
-        self.sphere_actor = p.add_mesh(sphere, color="#42b9e8", opacity=.45,
-                                       smooth_shading=True, name="water_sphere")
-        self.coil_actors = []
+        p,s=self.plotter,self.scanner; p.set_background(BG,top="#293d4d"); p.add_axes()
+        bore=shell_mesh(s.bore_radius_m*1000,s.bore_radius_m*1000+95,s.display_bore_length_m*1000)
+        self.bore=p.add_mesh(bore,color="#bdcbd5",opacity=.18,smooth_shading=True)
+        self.rims=[]
+        for z in (-250,250):
+            self.rims.append(p.add_mesh(pv.Circle(radius=300,resolution=128).translate((0,0,z),inplace=False).extract_feature_edges(boundary_edges=True,feature_edges=False,manifold_edges=False,non_manifold_edges=False),
+                color="#9ab0c2",line_width=3))
+        self.sphere=p.add_mesh(pv.Sphere(radius=80,theta_resolution=72,phi_resolution=72),
+            color="#4db7e4",opacity=.45,smooth_shading=True)
+        self.coils=[]
         for loop in s.receive.loops():
-            path = pv.lines_from_points(loop.points_m()*1000)
-            tube = path.tube(radius=1.2, n_sides=10)
-            self.coil_actors.append(p.add_mesh(tube, color="#d99348",
-                smooth_shading=True, name=f"rx_{loop.channel:02d}"))
-        labels = np.asarray([loop.center_m for loop in s.receive.loops()])*1000
-        labels[:, :2] *= 1.10
-        self.labels = p.add_point_labels(labels, [f"{i+1:02d}" for i in range(len(labels))],
-            font_size=12, text_color="white", shape_opacity=.4,
-            show_points=False, always_visible=True, name="channel_labels")
+            tube=pv.lines_from_points(loop.points_m()*1000).tube(radius=1.2,n_sides=10)
+            self.coils.append(p.add_mesh(tube,color="#d99348",smooth_shading=True))
+        centers=np.asarray([l.center_m for l in s.receive.loops()])*1100
+        self.labels=p.add_point_labels(centers,[f"{i:02d}" for i in range(1,17)],font_size=11,
+            show_points=False,always_visible=True,text_color="white")
         self.labels.SetVisibility(False)
-        arrow = pv.Arrow(start=(-170, 0, -55), direction=(0, 0, 1), scale=110)
-        p.add_mesh(arrow, color="#a4e7a1", name="b0_direction")
-        p.add_point_labels([[-170, 0, 70]], ["B0 +z"], font_size=14,
-                           text_color="white", show_points=False, shape_opacity=0)
-        p.add_text("SCANNER ISOCENTRE  |  GEOMETRY ONLY", position="upper_left",
-                   font_size=10, color="white")
+        p.add_mesh(pv.Arrow(start=(-185,0,-80),direction=(0,0,1),scale=150),color="#a4e7a1")
+        p.add_point_labels([[-185,0,90]],["B0 +z"],show_points=False,font_size=12)
+        self.fov_actor=None
+
+    def _update_fov(self,p):
+        bounds=tuple(v for c,f in zip(p.center_mm,p.fov_mm) for v in (c-f/2,c+f/2))
+        if self.fov_actor is not None:self.plotter.remove_actor(self.fov_actor,reset_camera=False,render=False)
+        self.fov_actor=self.plotter.add_mesh(pv.Box(bounds=bounds),style="wireframe",color=ACC,
+            line_width=2,opacity=.65,reset_camera=False,render=False)
+        self.fov_actor.SetVisibility(self.fov_check.isChecked()); self.plotter.render()
 
     def _reset_camera(self):
-        self.plotter.camera_position = [(420, -550, 350), (0, 0, 0), (0, 0, 1)]
+        self.plotter.camera_position=[(600,-750,450),(0,0,0),(0,0,1)]
         self.plotter.render()
 
-    def _bore_visible(self, checked):
-        for actor in [self.bore_actor, *self.bore_edges]:
-            actor.SetVisibility(checked)
-        self.plotter.render()
-
-    def _coils_visible(self, checked):
-        for actor in self.coil_actors:
-            actor.SetVisibility(checked)
-        self.plotter.render()
-
-    def _labels_visible(self, checked):
-        self.labels.SetVisibility(checked)
-        self.plotter.render()
-
-    def _phantom_visible(self, checked):
-        self.sphere_actor.SetVisibility(checked and self.imported is None)
+    def _visibility(self,*args):
+        for a in [self.bore,*self.rims]:a.SetVisibility(self.bore_check.isChecked())
+        for i,a in enumerate(self.coils):
+            a.SetVisibility(self.coil_check.isChecked())
+            a.GetProperty().SetColor(*((1.,.85,.3) if self.channel.currentIndex()==i+1 else (.85,.57,.28)))
+            a.GetProperty().SetOpacity(1 if self.channel.currentIndex() in (0,i+1) else .25)
+        self.labels.SetVisibility(self.coil_check.isChecked() and self.label_check.isChecked())
+        if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked())
+        alpha=self.opacity.value()/100; self.sphere.GetProperty().SetOpacity(alpha)
         if self.import_actor is not None:
-            self.import_actor.SetVisibility(checked)
-        self.plotter.render()
-
-    def _select_channel(self, index):
-        for i, actor in enumerate(self.coil_actors):
-            actor.GetProperty().SetColor(*( (1., .85, .3) if index == i+1 else (.85, .57, .28) ))
-            actor.GetProperty().SetOpacity(1. if index in (0, i+1) else .25)
-        if index:
-            loop = self.scanner.receive.loops()[index-1]
-            xyz = np.asarray(loop.center_m)*1000
-            self.channel_info.setText(f"Ch {index:02d} | centre: ({xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f}) mm")
-        else:
-            self.channel_info.setText("16 tangential receive loops.")
-        self.plotter.render()
-
-    def _set_opacity(self, value):
-        alpha = value / 100
-        self.sphere_actor.GetProperty().SetOpacity(alpha)
-        if self.import_actor is not None:
-            if self.imported.kind == "mesh":
-                self.import_actor.GetProperty().SetOpacity(alpha)
-            else:
-                self._volume_opacity(self.import_actor, self.imported.clim, alpha)
+            if self.imported.kind=="mesh":self.import_actor.GetProperty().SetOpacity(alpha)
+            else:self._volume_opacity(self.import_actor,self.imported.clim,alpha)
         self.plotter.render()
 
     @staticmethod
-    def _volume_opacity(actor, clim, alpha):
-        # Explicit scalar opacity transfer function; no intensity normalization of stored data.
-        lo, hi = clim
-        transfer = actor.GetProperty().GetScalarOpacity()
-        transfer.RemoveAllPoints()
-        transfer.AddPoint(lo, 0.)
-        transfer.AddPoint(lo + .1*(hi-lo), 0.)
-        transfer.AddPoint(lo + .5*(hi-lo), .18*alpha)
-        transfer.AddPoint(hi, .75*alpha)
-        transfer.Modified()
+    def _volume_opacity(actor,clim,alpha):
+        lo,hi=clim; tf=actor.GetProperty().GetScalarOpacity(); tf.RemoveAllPoints()
+        tf.AddPoint(lo,0); tf.AddPoint(lo+.1*(hi-lo),0); tf.AddPoint(lo+.5*(hi-lo),.18*alpha); tf.AddPoint(hi,.75*alpha); tf.Modified()
+
+    def _bounds(self,foreground=False):
+        if self.imported is None:
+            r=self.scanner.phantom.radius_m*1000
+            return np.array([[-r,r]]*3,dtype=float)
+        d=self.imported.dataset
+        if foreground and self.imported.kind=="volume":
+            data=np.asarray(d.point_data["intensity"]).reshape(d.dimensions,order="F")
+            mask=np.isfinite(data)&(data!=0)
+            if mask.any():
+                limits=[]
+                for axis in range(3):
+                    ids=np.flatnonzero(mask.any(axis=tuple(i for i in range(3) if i!=axis)))
+                    limits.append((ids[0]-.5,ids[-1]+.5))
+                corners=np.array(np.meshgrid(*limits,indexing="ij")).reshape(3,-1).T
+                world=(corners*np.asarray(d.spacing))@np.asarray(d.direction_matrix).T+np.asarray(d.origin)
+                return np.column_stack((world.min(axis=0),world.max(axis=0)))
+        return np.asarray(d.bounds).reshape(3,2)
+
+    def _refresh_views(self,*args):
+        if self._busy:return
+        try:p=self._protocol()
+        except Exception:return
+        bounds=self._bounds()
+        for axis,(title,fig,cv,w) in self.planning.items():
+            # Display horizontal then vertical axes; all views use scanner millimetres.
+            u,v={0:(1,2),1:(0,2),2:(0,1)}[axis]
+            c=np.asarray(p.center_mm); f=np.asarray(p.fov_mm)
+            lo=np.minimum(bounds[:,0],c-f/2)-10; hi=np.maximum(bounds[:,1],c+f/2)+10
+            a=np.linspace(lo[u],hi[u],180); b=np.linspace(lo[v],hi[v],180)
+            aa,bb=np.meshgrid(a,b); xyz=np.zeros((*aa.shape,3))
+            xyz[...,axis]=w.value(); xyz[...,u]=aa; xyz[...,v]=bb
+            fig.clear(); ax=fig.add_subplot(111); style_axis(ax,f"{title} · {w.value():.1f} mm · geometric localizer")
+            if self.imported is None:
+                values=self.scanner.phantom.contains(xyz*1e-3).astype(float)
+                ax.imshow(values,origin="lower",extent=[a[0],a[-1],b[0],b[-1]],cmap="gray",vmin=0,vmax=1)
+            elif self.imported.kind=="volume":
+                d=self.imported.dataset
+                index=((xyz-np.asarray(d.origin))@np.asarray(d.direction_matrix))/np.asarray(d.spacing)
+                data=np.asarray(d.point_data["intensity"]).reshape(d.dimensions,order="F")
+                values=map_coordinates(data,np.moveaxis(index,-1,0),order=1,mode="constant",cval=0,prefilter=False)
+                ax.imshow(values,origin="lower",extent=[a[0],a[-1],b[0],b[-1]],cmap="gray",vmin=self.imported.clim[0],vmax=self.imported.clim[1])
+            else:
+                origin=np.zeros(3); origin[axis]=w.value(); normal=np.eye(3)[axis]
+                section=self.imported.dataset.slice(normal=normal,origin=origin)
+                lines=section.lines; j=0
+                while j<len(lines):
+                    n=lines[j]; pts=section.points[lines[j+1:j+1+n]]
+                    ax.plot(pts[:,u],pts[:,v],color=FG,lw=1); j+=n+1
+            if abs(w.value()-c[axis])<=f[axis]/2:
+                ax.add_patch(Rectangle((c[u]-f[u]/2,c[v]-f[v]/2),f[u],f[v],fill=False,edgecolor=ACC,lw=1.3,ls="--"))
+            ax.axvline(self.planning[u][3].value(),color="#bbd08a",lw=.6,alpha=.7)
+            ax.axhline(self.planning[v][3].value(),color="#bbd08a",lw=.6,alpha=.7)
+            ax.set(xlim=(lo[u],hi[u]),ylim=(lo[v],hi[v]),aspect="equal",
+                xlabel="XYZ"[u]+" (mm)",ylabel="XYZ"[v]+" (mm)")
+            ax.xaxis.label.set_color(FG); ax.yaxis.label.set_color(FG); ax.xaxis.label.set_size(8); ax.yaxis.label.set_size(8)
+            cv.draw_idle()
+
+    def _localizer(self):
+        try:
+            bounds=self._bounds(foreground=True); p=self._protocol()
+            center=bounds.mean(axis=1); fov=np.maximum(5,np.ceil((np.ptp(bounds,axis=1)+2*self.margin.value())/5)*5)
+            p.fov_mm=tuple(fov); p.center_mm=tuple(center)
+            self._apply_protocol(p)
+            self._busy=True
+            try:
+                for axis,(_,_,_,w) in self.planning.items():w.setValue(center[axis])
+            finally:self._busy=False
+            self._refresh_views(); self.visual.setCurrentIndex(0)
+            self.side_status.setText("Geometric localizer complete. FOV fitted to model bounds plus margin.")
+        except Exception as exc:self._error("Localizer",exc)
 
     def _import_mesh(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load mesh", "",
-            "Meshes (*.stl *.obj *.ply *.vtp *.vtk)")
-        if not path:
-            return
-        unit, accepted = QtWidgets.QInputDialog.getItem(self, "Mesh units",
-            "Source coordinate units:", ["mm", "cm", "m"], 0, False)
-        if accepted:
-            self._load(lambda: load_mesh(path, unit))
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load mesh","","Meshes (*.stl *.obj *.ply *.vtp *.vtk)")
+        if path:
+            unit,ok=QtWidgets.QInputDialog.getItem(self,"Mesh units","Source coordinate units:",["mm","cm","m"],0,False)
+            if ok:self._load_model(lambda:load_mesh(path,unit))
 
     def _import_nifti(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load NIfTI", "",
-            "NIfTI volumes (*.nii *.nii.gz)")
-        if path:
-            self._load(lambda: load_nifti(path))
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load MRI volume","","NIfTI (*.nii *.nii.gz)")
+        if path:self._load_model(lambda:load_nifti(path))
 
-    def _load(self, loader):
+    def _load_model(self,loader):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            model = loader()
-            alpha = self.opacity.value()/100
-            if model.kind == "mesh":
-                actor = self.plotter.add_mesh(model.dataset, color="#55c8ef",
-                    smooth_shading=True, opacity=alpha, reset_camera=False, render=False)
+            model=loader(); alpha=self.opacity.value()/100
+            if model.kind=="mesh":actor=self.plotter.add_mesh(model.dataset,color="#55c8ef",opacity=alpha,smooth_shading=True,reset_camera=False)
             else:
-                actor = self.plotter.add_volume(model.dataset, scalars="intensity",
-                    cmap="gray", clim=model.clim, opacity="linear", shade=False,
-                    show_scalar_bar=False, reset_camera=False, render=False)
-                self._volume_opacity(actor, model.clim, alpha)
-            if self.import_actor is not None and self.import_actor is not actor:
-                self.plotter.remove_actor(self.import_actor, reset_camera=False, render=False)
-            self.imported, self.import_actor = model, actor
-            self.phantom_check.setChecked(True)
-            self._phantom_visible(True)
-            bounds = np.asarray(model.dataset.bounds).reshape(3, 2)
-            extent = bounds[:, 1] - bounds[:, 0]
-            text = f"{model.name}\n{model.description}\nExtent: {extent[0]:.1f} × {extent[1]:.1f} × {extent[2]:.1f} mm"
-            if np.hypot(*np.max(np.abs(bounds[:2]), axis=1)) > self.scanner.receive.ring_radius_m*1000:
-                text += "\nCheck clearance: model bounding box may extend beyond the coil ring."
-            self.model_info.setText(text)
-            self.statusBar().showMessage("Model loaded locally; no material properties inferred.")
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, "Import failed", str(exc))
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+                actor=self.plotter.add_volume(model.dataset,scalars="intensity",cmap="gray",clim=model.clim,opacity="linear",show_scalar_bar=False,reset_camera=False,shade=False)
+                self._volume_opacity(actor,model.clim,alpha)
+            if self.import_actor is not None and self.import_actor is not actor:self.plotter.remove_actor(self.import_actor,reset_camera=False)
+            self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False)
+            self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
+            self._refresh_views(); self.plotter.render()
+            self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
+        except Exception as exc:self._error("Import",exc)
+        finally:QtWidgets.QApplication.restoreOverrideCursor()
 
     def _restore_sphere(self):
-        if self.import_actor is not None:
-            self.plotter.remove_actor(self.import_actor, reset_camera=False)
-        self.imported = self.import_actor = None
-        self.phantom_check.setChecked(True)
-        self._phantom_visible(True)
-        self.model_info.setText("Water sphere at scanner isocentre.\nT1 = 3 s; T2 = 2 s (illustrative).")
-        self.statusBar().showMessage("Default water sphere restored.")
+        if self.import_actor is not None:self.plotter.remove_actor(self.import_actor,reset_camera=False)
+        self.imported=self.import_actor=None; self.sphere.SetVisibility(True)
+        self.model_info.setText("Water sphere · Ø 160 mm"); self._refresh_views(); self.plotter.render()
 
-    def closeEvent(self, event):
-        self.plotter.close()
-        super().closeEvent(event)
+    def _load_protocol(self):
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load protocol","","MRI Digital Twin protocol (*.json)")
+        if path:
+            try:self._apply_protocol(load_protocol(path)); self.side_status.setText("Protocol loaded.")
+            except Exception as exc:self._error("Protocol load",exc)
+
+    def _save_protocol(self):
+        path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Save protocol","ME_GRE.json","Protocol (*.json)")
+        if path:
+            try:
+                p=self._protocol(); timing(p,self._hardware())
+                save_protocol(Path(path).with_suffix(".json"),p); self.side_status.setText("Protocol saved.")
+            except Exception as exc:self._error("Protocol save",exc)
+
+    def _scan(self):
+        if self.worker is not None:return
+        try:
+            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Restore water sphere to scan.")
+            p,h=self._protocol(),self._hardware(); validate_preview(p,h,self.scanner)
+        except Exception as exc:self._error("Cannot scan",exc);return
+        self.progress.setValue(0); self.side_status.setText("Simulating ideal GRE preview…")
+        self.settings.setEnabled(False); self.sidebar.setEnabled(False)
+        self.worker=ScanThread(p,h,self.scanner,self)
+        self.worker.progress.connect(self.progress.setValue)
+        self.worker.completed.connect(self._scan_complete)
+        self.worker.failed.connect(lambda msg:self._error("Scan failed",msg))
+        self.worker.finished.connect(self._scan_finished); self.worker.start()
+
+    def _scan_complete(self,result):
+        self.result=result; self.echo.blockSignals(True); self.echo.clear()
+        for te in result["te_ms"]:self.echo.addItem(f"TE {te:g} ms")
+        self.echo.blockSignals(False)
+        self.result_slice.setRange(0,result["complex_image"].shape[-1]-1)
+        self.result_slice.setValue(result["complex_image"].shape[-1]//2)
+        self.result_coil.setRange(1,result["kspace"].shape[1])
+        self.export_button.setEnabled(True); self.progress.setValue(100)
+        self.side_status.setText("Reference acquisition complete. Data in arbitrary units.")
+        self.visual.setCurrentIndex(1); self._draw_result()
+
+    def _scan_finished(self):
+        worker=self.worker; self.worker=None; self.settings.setEnabled(True); self.sidebar.setEnabled(True)
+        if worker:worker.deleteLater()
+
+    def _draw_result(self,*args):
+        self.result_fig.clear()
+        if self.result is None:
+            ax=self.result_fig.add_subplot(111); ax.set_facecolor(BG); ax.axis("off")
+            ax.text(.5,.5,"No acquisition yet\nRun localizer, verify timing, then press SCAN.",color=FG,ha="center",va="center",transform=ax.transAxes)
+        else:
+            e=max(0,self.echo.currentIndex()); img=self.result["complex_image"][e]; z=min(self.result_slice.value(),img.shape[-1]-1)
+            c=self.result_coil.value()-1; raw=self.result["kspace"][e,c]; sens=self.result["receive_sensitivity"][c]
+            ax=self.result_fig.subplots(2,2).ravel()
+            values=[(np.abs(img[:,:,z]),"Magnitude · axial","gray",None,None),
+                (np.angle(img[:,:,z]),"Phase · axial (rad)","twilight",-np.pi,np.pi),
+                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])),f"Log k-space · Rx {c+1} · central kz","gray",None,None),
+                (np.abs(sens[:,:,z]),f"Receive sensitivity · Rx {c+1} (relative)","viridis",0,1)]
+            for a,(data,title,cmap,lo,hi) in zip(ax,values):
+                style_axis(a,title); a.imshow(data.T,origin="lower",cmap=cmap,vmin=lo,vmax=hi); a.set_xticks([]);a.set_yticks([])
+        self.result_canvas.draw_idle()
+
+    def _export(self):
+        if self.result is None:return
+        path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Export acquisition","GRE_acquisition.npz","NumPy archive (*.npz)")
+        if path:
+            try:save_result(path,self.result); self.side_status.setText("Acquisition exported.")
+            except Exception as exc:self._error("Export",exc)
+
+    def _error(self,title,exc):
+        self.side_status.setText(f"{title}: {exc}")
+        QtWidgets.QMessageBox.warning(self,title,str(exc))
+
+    def closeEvent(self,event):
+        if self.worker is not None:
+            self.statusBar().showMessage("Wait for the current reference acquisition to finish."); event.ignore(); return
+        self.plotter.close(); super().closeEvent(event)
 
 
 def main():
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+    app=QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    window=MainWindow(); window.show(); sys.exit(app.exec())
