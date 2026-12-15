@@ -47,6 +47,13 @@ class Hardware:
     kspace_fraction_pct: float = 100.0
     apodization: str = "None"
     fft_backend: str = "CPU"
+    simulation_engine: str = "Analytical"
+    bloch_rf_step_us: float = 10.0
+    bloch_slice_extent: int = 3  # multiples of slice thickness; 0 = full object
+    bloch_isochromats: int = 5
+    bloch_decay: str = "Effective T2*"
+    bloch_support: str = "Prescribed FOV"
+    bloch_chunk_spins: int = 16384
 
     @property
     def gamma_hz_t(self):
@@ -75,6 +82,12 @@ class Protocol:
     averages: int = 1
     readout: str = "Bipolar"
     spoiler_cycles: float = 2.0
+    rf_spoiling_deg: float = 117.0
+    dummy_scans: int = 32
+    spoiling: str = "RF + gradient"
+    phase_order: str = "Linear"
+    rf_shape: str = "Auto"
+    rf_tbw: float = 4.0
 
     @property
     def is_2d(self):
@@ -90,16 +103,18 @@ class Protocol:
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 2, "sequence": "spoiled ME-GRE",
+    Path(path).write_text(json.dumps({"schema": 3, "sequence": "spoiled ME-GRE",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE")):
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE")):
         raise ValueError("Unsupported MRI Digital Twin GRE protocol schema.")
     data = doc["protocol"]
-    if set(data) != {f.name for f in fields(Protocol)}:
+    names={f.name for f in fields(Protocol)}
+    added={"rf_spoiling_deg","dummy_scans","spoiling","phase_order","rf_shape","rf_tbw"}
+    if set(data)!=(names if doc["schema"]==3 else names-added):
         raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
         data[key] = tuple(data[key])
@@ -113,7 +128,7 @@ def validate_parameters(p):
         if len(getattr(p,name)) != 3:
             raise ValueError(f"{name} must have three components.")
     values = [p.tr_ms, p.flip_deg, p.rf_ms, p.bandwidth_hz_px, p.spoiler_cycles,
-              *p.te_ms, *p.fov_mm, *p.center_mm, *p.matrix, p.averages]
+              *p.te_ms, *p.fov_mm, *p.center_mm, *p.matrix, p.averages,p.rf_spoiling_deg,p.dummy_scans,p.rf_tbw]
     if not all(math.isfinite(x) for x in values):
         raise ValueError("All numeric parameters must be finite.")
     if not isinstance(p.name,str) or not p.name.strip():
@@ -127,15 +142,29 @@ def validate_parameters(p):
         raise ValueError("FOV must be positive and matrix x/y >= 4 and z >= 1.")
     if type(p.averages) is not int or p.averages<1 or p.spoiler_cycles<0:
         raise ValueError("Invalid averages or spoiler moment.")
+    if type(p.dummy_scans) is not int or p.dummy_scans<0 or p.spoiling not in ("RF + gradient","Gradient only","Ideal transverse reset") or p.phase_order not in ("Linear","Centric"):
+        raise ValueError("Invalid preparation, spoiling or phase ordering.")
+    if p.rf_shape not in ("Auto","Rectangular","Hamming sinc","Hann sinc","Gaussian") or not 1<=p.rf_tbw<=12:
+        raise ValueError("Invalid RF shape or nominal time-bandwidth product.")
     if p.readout not in ("Bipolar","Monopolar"):
         raise ValueError("Unsupported readout polarity.")
+
+
+def rf_envelope(p,x):
+    """Signed RF envelope on normalized time [-.5,.5]."""
+    shape=p.rf_shape
+    if shape=="Auto":shape="Hamming sinc" if p.is_2d else "Rectangular"
+    if shape=="Rectangular":return np.ones_like(x)
+    if shape=="Gaussian":return np.exp(-.5*(x/.16)**2)
+    window=.54+.46*np.cos(2*np.pi*x) if shape=="Hamming sinc" else .5+.5*np.cos(2*np.pi*x)
+    return np.sinc(p.rf_tbw*x)*window
 
 
 def rf_estimate(p,h):
     """Nominal rectangular 3D or windowed sinc 2D RF envelope; B1+ rotating component."""
     # For 2D, nominal TBW=4 windowed sinc pulse (ideal slab signal model).
     x=np.linspace(-.5,.5,257)
-    envelope=np.sinc(4*x)*(.54+.46*np.cos(2*np.pi*x)) if p.is_2d else np.ones_like(x)
+    envelope=rf_envelope(p,x)
     mean_area=np.trapezoid(envelope,x)
     mean_power=np.trapezoid(envelope**2,x)
     b1_ut = np.deg2rad(p.flip_deg)/(2*np.pi*h.gamma_hz_t*p.rf_ms*1e-3*mean_area)*1e6
@@ -159,7 +188,7 @@ def trapezoid(moment, gmax, slew):
     return math.copysign(peak,moment), ramp, flat
 
 
-def timing(p,h):
+def timing(p,h,ky_index=None,kz_index=None):
     """Worst-case phase-encoding timing, continuous (not hardware rasterized).
 
     Returns piecewise linear waveforms in seconds, T/m. RF is nominally slice-selective for Nz=1, nonselective otherwise.
@@ -181,7 +210,7 @@ def timing(p,h):
     read=1/p.bandwidth_hz_px
     dwell=read/n[0]
     gx=1/(gamma*fov[0]*dwell)
-    gz_slice=4/(gamma*rf*fov[2]) if p.is_2d else 0.
+    gz_slice=p.rf_tbw/(gamma*rf*fov[2]) if p.is_2d else 0.
     slice_ramp=gz_slice/slew
     rf_start=slice_ramp
     rf_end=rf_start+rf
@@ -209,8 +238,8 @@ def timing(p,h):
         return 2*rt+flat
     def moment(axis,start,area):
         return add(axis,start,*trapezoid(area,gmax,slew))
-    ky=n[1]//2/(gamma*fov[1])
-    kz=n[2]//2/(gamma*fov[2])
+    ky=(n[1]//2 if ky_index is None else ky_index)/(gamma*fov[1])
+    kz=(n[2]//2 if kz_index is None else kz_index)/(gamma*fov[2])
     if p.is_2d:
         add("Gz",0.,gz_slice,slice_ramp,rf)
         z_pre=moment("Gz",encoding_start,-gz_slice*(rf+slice_ramp)/2)

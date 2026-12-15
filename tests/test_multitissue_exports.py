@@ -15,7 +15,7 @@ def test_tissue_labels_and_signal():
     for tissue in (water,fat):
         a,b=tissue_signal(p,tissue,np.array([.010,.018]))
         assert np.isclose(abs(b/a),np.exp(-.008/tissue["t2star_s"]))
-        assert np.isclose(np.angle(b/a),np.angle(np.exp(2j*np.pi*tissue["offset_hz"]*.008)))
+        assert np.isclose(np.angle(b/a),np.angle(np.exp(-2j*np.pi*tissue["offset_hz"]*.008)))
     assert np.isclose(abs(tissue_signal(p,fat,.018)/tissue_signal(p,fat,.010)),np.exp(-.008/.035))
     assert tissue_parameters(s,Hardware(b0_t=7))[1]["offset_hz"] < fat["offset_hz"]
 

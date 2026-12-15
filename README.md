@@ -1,6 +1,6 @@
 # MRI Digital Twin
 
-v0.4.1 — configurable MRI scanner research prototype: 2D/3D multi-echo GRE, quantitative synthetic phantoms, controlled field errors, shimming, artifacts, and optional CUDA FFT acceleration.
+v0.5 — event-driven Bloch GRE acquisition plus configurable MRI scanner research prototype: 2D/3D multi-echo GRE, quantitative synthetic phantoms, controlled field errors, shimming, artifacts, and optional CUDA FFT acceleration.
 
 ## Start
 
@@ -17,7 +17,7 @@ Core dependencies: NumPy >= 2, SciPy, matplotlib, nibabel, pyvista, pyvistaqt, P
 ## Console
 
 - Startup: 160 mm water sphere with a 70 mm fat-like core, 16 Rx channels, 3 T, 1H, three-echo GRE (TE 10/14/18 ms, TR 24 ms, flip 15°, bipolar readout, 64³, 256 mm FOV).
-- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Built-in quantitative presets and explicitly configured H1 relative PD proxies are scannable; other intensity volumes and meshes remain planning-only. Protocol load/save is separate; existing schema 1 files still load and new saves use schema 2. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
+- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Built-in quantitative presets and explicitly configured H1 relative PD proxies are scannable; other intensity volumes and meshes remain planning-only. Protocol load/save is separate; existing schema 1/2 files still load and new saves use schema 3. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
 - Planning: 3D bore, phantom, Rx loops, FOV wireframe, sagittal/axial/coronal slices, linked crosshairs, geometric localizer. The localizer preserves prescribed thickness and z centre in 2D.
 - Settings: General/System, Sequence Editor, Routine/Contrast, Resolution/Geometry, Adjustments/Shim, Artifacts/Recon, Simulation/Compute, RF/SAR.
 - Acquired images: echo/plane/slice/channel selection, shared magnitude window, linked voxel values, phase, k-space, selectable Rx magnitude/phase, B0 pre/post shim, relative B1+, tissue labels, mixed fraction and sampling mask. A single-slice acquisition displays axial results only.
@@ -44,7 +44,7 @@ Set FOV (180,180,2) mm, matrix (128,128,1) for an axial 2D slice at the prescrib
 
 ## Optional CUDA
 
-CPU is default; no new mandatory dependency. In Simulation/Compute choose Auto or CUDA after installing one CuPy wheel compatible with your NVIDIA driver/toolkit, e.g. `python -m pip install "cupy-cuda12x[ctk]"` (CUDA 12) or `"cupy-cuda13x[ctk]"` (CUDA 13). Do not install both. See https://docs.cupy.dev/en/stable/install.html. FFTs execute on GPU when selected, other field/occupancy calculations and disk-backed data remain CPU; Auto falls back if CUDA initialization fails, runtime errors are reported. Not a fully GPU-resident Bloch solver. Speed depends on FFT size, transfers, VRAM and disk. Large simulations use temporary memmaps and per-coil processing; estimated disk/RAM displayed, optional psutil check. Abrupt termination may leave mri_twin_* temporary folders.
+The desktop defaults to Auto (CUDA if available, otherwise CPU); the Python API defaults to CPU. No new mandatory dependency. In Simulation/Compute choose Auto or CUDA after installing one CuPy wheel compatible with your NVIDIA driver/toolkit, e.g. `python -m pip install "cupy-cuda12x[ctk]"` (CUDA 12) or `"cupy-cuda13x[ctk]"` (CUDA 13). Do not install both. See https://docs.cupy.dev/en/stable/install.html. FFTs execute on GPU when selected, other field/occupancy calculations and disk-backed data remain CPU; Auto falls back if CUDA initialization fails, runtime errors are reported. Not a fully GPU-resident Bloch solver. Speed depends on FFT size, transfers, VRAM and disk. Large simulations use temporary memmaps and per-coil processing; estimated disk/RAM displayed, optional psutil check. Abrupt termination may leave mri_twin_* temporary folders.
 
 ## Export and validation
 
@@ -57,3 +57,30 @@ Run `python -m pytest -q`. Tests cover geometry, imports, timing and ADC locatio
 The loader accepts single 3D images, trailing singleton axes and selected frames of 4D images. It preserves the original affine and centers the displayed image. Sheared affine grids are resampled linearly to an orthogonal RAS grid and the change is reported; oblique orthogonal grids retain orientation. If 3D volume rendering raises an error, the planning slices remain available. Complex data are not interpreted as PD.
 
 After loading a real-valued NIfTI, choose planning only or opt into the H1 relative PD proxy. Nonnegative intensities are divided by their global maximum; the normalized image is sampled in scanner coordinates at subvoxel locations. The user supplies uniform T1, T2 and T2* (defaults 1200, 80, 50 ms; illustrative). This is a relative intensity-based model, not an inference of tissue relaxation, susceptibility, fat, or quantitative PD. The image may already contain coil shading and contrast. The normalized PD proxy map can be inspected and exported; metadata records source name, frame, normalization, spatial transform and assumptions. Arbitrary meshes remain planning-only. No absolute calibration or 2H metabolic concentration is inferred.
+
+
+## v0.5: event-driven Bloch acquisition
+
+Desktop defaults to **Bloch** (Simulation / Compute); Analytical remains available for fast parameter sweeps and the Python API defaults to Analytical for backwards compatibility. The three-echo GRE startup protocol and 64³ matrix are unchanged. Direct 3D is computationally demanding; start with 32×32×1 or 64×64×1, FOV 180×180×2 mm, then increase subvoxel density and matrix. A workload upper bound and confirmation dialog are provided. The cancel button checks at simulation checkpoints and retains the previous completed acquisition.
+
+### Physical model
+
+- Each spatial subvoxel sample has a persistent magnetization vector (Mx, My, Mz), intrinsic/empirical relaxation, chemical shift, local B0/B1 and complex coil reception. Positions are sampled analytically or from the imported PD proxy. No averaging of spin positions before excitation or spatial encoding.
+- RF: midpoint piecewise rotations with symmetric relaxation splitting. A reusable affine RF propagator is calculated per spin, using the actual programmed envelope and slice-select gradient during RF. Settings: Auto (rectangular 3D / Hamming-windowed sinc 2D), rectangular, Hamming sinc, Hann sinc, Gaussian, nominal TBW, RF duration and maximum RF timestep. Slice thickness is nominal; the effective profile depends on the pulse and B0/B1. RF bandwidth of arbitrary envelope shapes need not equal the nominal TBW. 2D support defaults to 3× prescribed thickness; set 0 for full object depth if sidelobe/out-of-slice signal matters. 3D remains nonselective.
+- RF-off propagation uses exact integrated trapezoid moments and exponential T1/T2 relaxation, not a discretized tiny timestep. Separate actual signed ky/kz phase moments are used per acquired line; rewind moments cancel between TRs. No ideal transverse reset unless explicitly selected.
+- GRE preparations: configurable dummy scans, quadratic RF phase cycling (default 117° increment), gradient-only or RF+gradient spoiling, optional ideal transverse reset, linear or centric phase order, repeated averages with continuing magnetization history. Receiver demodulates current RF phase. Nominal acquisition time includes dummy TRs in Bloch mode. No arbitrary sequence/gradient raster yet.
+- Direct ADC: sum each spin's complex transverse magnetization times its receive sensitivity at every acquired ADC instant. Readout evolution is factored into reusable spin/time kernels; no forward FFT is used for Bloch raw data. Reconstruction uses the existing FFT and complex sensitivity-weighted combination. Coils are evaluated at spin locations; displayed maps remain nominal FOV voxel-centre maps. Signal is normalized arbitrary units, not absolute voltage.
+- Transverse relaxation choices: Effective T2* (irreversible phenomenological decay), Intrinsic T2 (no additional empirical dephasing), Isochromats (T2*) (intrinsic T2 plus deterministic samples of a Lorentzian static frequency distribution, with HWHM=(1/T2*−1/T2)/(2π); finite samples approximate decay and can refocus). Increase isochromats and subvoxel density for convergence. No microscopic susceptibility solver yet.
+- Encoded spin support: Prescribed FOV crops; Full phantom includes outside-FOV spins on the same sampling lattice and naturally folds their signal into the encoded FOV (no anti-alias filters or readout oversampling yet). For 2D, independent finite excitation support remains applicable. Nominal tissue fraction and B0/B1 map exports describe the prescribed grid, not the folded signal or actual slice profile.
+- CUDA uses CuPy for RF propagators, spin-vector evolution, ADC matrix products and reconstruction FFT. Geometry, coil fields and storage remain CPU. Auto falls back on CUDA initialization failure; runtime errors are reported. Change batch size to manage VRAM. Direct scans can take much longer than real scan time, especially at high resolution. Workload count is not a runtime guarantee.
+- **Phase convention migration:** v0.5 uses M+=Mx+iMy and dM/dt=gamma M×B, so positive off-resonance and positive gradients both cause negative phase rotation. The analytical engine's legacy off-resonance sign is corrected to match this convention. Prior phase/k-space exports may differ in off-resonance sign; compare metadata and do not mix silently.
+- Export metadata records engine, actual RF step, spin count, spoiling, phase order, preparation, support and relaxation model. Existing artifact controls still work but ghost phase errors and retrospective truncation are imposed models, not hardware-derived artifacts.
+- Still missing: susceptibility dipole fields, true multicomponent tissue/quantitative map import, motion, diffusion, flow, exchange, gradient nonlinearities and eddy currents, arbitrary sequence import, physical Tx/receive EM, pTx, real shim coil constraints, local SAR and accelerated imaging. This is a GRE Bloch research reference, not a complete MRI digital twin or a validated clinical simulator.
+
+### NIfTI roundoff repair
+
+If NiBabel raises the specific negative-w² quaternion error, retry with a scoped tolerance of 1e-6 only for tiny negative values. Restore the header-class tolerance immediately and do not modify the source file. Large invalid quaternion errors remain errors. The exact user file was not available for reproduction.
+
+### Tests
+
+Run `python -m pytest -q`. New tests cover RF rotations, relaxation, finite slice profiles, exact signed gradient moments, protocol roundtrip, direct single-spin ADC, support and cancellation, and quaternion retry. Validate CPU/CUDA agreement and convergence at smaller RF timesteps and higher subvoxel density before using results scientifically.

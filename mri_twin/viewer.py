@@ -18,6 +18,7 @@ from .importers import load_mesh, load_nifti, nifti_frames
 from .pd_volume import PDVolume
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
 from .preview import acquire, validate_preview, resource_estimate, coverage_warning
+from .bloch import estimate_work, ScanCancelled
 from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
 
@@ -92,12 +93,20 @@ class ScanThread(QtCore.QThread):
     progress=QtCore.Signal(int)
     completed=QtCore.Signal(object)
     failed=QtCore.Signal(str)
+    cancelled=QtCore.Signal()
 
     def __init__(self,p,h,s,parent=None):
         super().__init__(parent); self.p=p; self.h=h; self.s=s
+        self._last_progress=-1
+
+    def _progress(self,value):
+        if self.isInterruptionRequested():raise ScanCancelled("Scan cancelled.")
+        if value!=self._last_progress:
+            self._last_progress=value; self.progress.emit(value)
 
     def run(self):
-        try: self.completed.emit(acquire(self.p,self.h,self.s,self.progress.emit))
+        try: self.completed.emit(acquire(self.p,self.h,self.s,self._progress))
+        except ScanCancelled:self.cancelled.emit()
         except Exception as exc: self.failed.emit(str(exc))
 
 
@@ -123,13 +132,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.brain_actors=[]; self._calibration_identity=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.4.1")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.5")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.4.1"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.5"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -224,14 +233,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
         seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
         sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
-        sl.addWidget(sw,1)
+        sl.addWidget(scroll(sw),1)
         self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
         self._add(sf,self.pwidgets,"te_ms","Echo times (ms, comma-separated)",QtWidgets.QLineEdit())
         self._add(sf,self.pwidgets,"rf_ms","RF duration (ms)",spin(.02,20,1,.1,3))
         polarity=QtWidgets.QComboBox(); polarity.addItems(["Bipolar","Monopolar"])
         self._add(sf,self.pwidgets,"readout","Readout train",polarity)
         self._add(sf,self.pwidgets,"spoiler_cycles","Spoiler (cycles / readout voxel)",spin(0,20,2,.5))
-        sf.addRow("RF spoiling",QtWidgets.QLabel("Ideal complete spoiling (preview)"))
+        shape=QtWidgets.QComboBox(); shape.addItems(["Auto","Rectangular","Hamming sinc","Hann sinc","Gaussian"])
+        self._add(sf,self.pwidgets,"rf_shape","RF envelope",shape)
+        self._add(sf,self.pwidgets,"rf_tbw","Nominal RF time-bandwidth",spin(1,12,4,.5,2))
+        spoiling=QtWidgets.QComboBox(); spoiling.addItems(["RF + gradient","Gradient only","Ideal transverse reset"])
+        self._add(sf,self.pwidgets,"spoiling","Spoiling (Bloch)",spoiling)
+        self._add(sf,self.pwidgets,"rf_spoiling_deg","RF phase increment (°)",spin(-360,360,117,1,2))
+        self._add(sf,self.pwidgets,"dummy_scans","Dummy excitations (Bloch)",integer(0,2000,32))
+        order=QtWidgets.QComboBox(); order.addItems(["Linear","Centric"])
+        self._add(sf,self.pwidgets,"phase_order","Phase encoding order (Bloch)",order)
         self.seq_fig,self.seq_canvas=canvas(); sl.addWidget(self.seq_canvas,2)
         self.settings.addTab(seq,"Sequence Editor")
 
@@ -239,7 +256,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(routine,self.pwidgets,"tr_ms","TR (ms)",spin(.1,10000,24,1,3))
         self._add(routine,self.pwidgets,"flip_deg","Flip angle (°)",spin(.1,180,15,1))
         self._add(routine,self.pwidgets,"bandwidth_hz_px","Receiver bandwidth (Hz/pixel)",spin(10,10000,500,50))
-        self._add(routine,self.pwidgets,"averages","Averages (noise-free preview)",integer(1,64,1))
+        self._add(routine,self.pwidgets,"averages","Averages",integer(1,64,1))
         self.acquisition_mode=QtWidgets.QLabel(); routine.addRow("Acquisition",self.acquisition_mode)
         routine.addRow("Acceleration",QtWidgets.QLabel("R = 1 (parallel imaging pending)"))
         self.scan_time=QtWidgets.QLabel(); routine.addRow("Nominal scan time",self.scan_time)
@@ -286,11 +303,22 @@ class MainWindow(QtWidgets.QMainWindow):
         artifacts.addRow(QtWidgets.QLabel("Truncation is retrospective zero-fill; nominal scan time unchanged. Ghost phase is a controlled line error."))
 
         compute=self._form_tab("Simulation / Compute")
+        engine=QtWidgets.QComboBox(); engine.addItems(["Bloch","Analytical"])
+        self._add(compute,self.hwidgets,"simulation_engine","Acquisition engine",engine)
         self._add(compute,self.hwidgets,"supersampling","Subvoxel samples per axis",integer(1,4,2))
-        self._add(compute,self.hwidgets,"field_bins","B0 interpolation bins",integer(2,32,8))
-        gpu=QtWidgets.QComboBox(); gpu.addItems(["CPU","Auto","CUDA"])
-        self._add(compute,self.hwidgets,"fft_backend","FFT backend",gpu)
-        compute.addRow(QtWidgets.QLabel("CUDA uses optional CuPy. Field generation and occupancy remain CPU. Auto falls back to CPU."))
+        self._add(compute,self.hwidgets,"field_bins","B0 interpolation bins (analytical only)",integer(2,32,8))
+        gpu=QtWidgets.QComboBox(); gpu.addItems(["Auto","CPU","CUDA"])
+        self._add(compute,self.hwidgets,"fft_backend","Compute device",gpu)
+        self._add(compute,self.hwidgets,"bloch_rf_step_us","Maximum RF integration step (µs)",spin(.1,100,10,1,2))
+        self._add(compute,self.hwidgets,"bloch_slice_extent","2D excitation support (× thickness; 0=full object)",integer(0,15,3))
+        decay=QtWidgets.QComboBox(); decay.addItems(["Effective T2*","Intrinsic T2","Isochromats (T2*)"])
+        self._add(compute,self.hwidgets,"bloch_decay","Transverse relaxation model",decay)
+        self._add(compute,self.hwidgets,"bloch_isochromats","Isochromats per spatial sample",integer(3,64,5))
+        support=QtWidgets.QComboBox(); support.addItems(["Prescribed FOV","Full phantom"])
+        self._add(compute,self.hwidgets,"bloch_support","Encoded spin support (Bloch)",support)
+        self._add(compute,self.hwidgets,"bloch_chunk_spins","Spin batch size",integer(256,65536,16384))
+        self.work_info=QtWidgets.QLabel(); self.work_info.setWordWrap(True); compute.addRow("Bloch workload",self.work_info)
+        hint=QtWidgets.QLabel("Direct Bloch sums ADC from all spins, not forward FFT. CUDA uses optional CuPy for spin propagation and ADC. Field sampling remains CPU. Start with a low-resolution 2D scan."); hint.setWordWrap(True); compute.addRow(hint)
 
         sar=self._form_tab("RF / SAR")
         self._add(sar,self.hwidgets,"absorption_w_per_ut2","Absorbed RF calibration (W/µT²)",spin(0,100000,0,.1,5))
@@ -309,7 +337,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._busy=False
         self._apply_protocol(Protocol())
         self._reset_camera()
-        self.statusBar().showMessage("Localizer is geometric; scan uses built-in tissue models and ideal GRE.")
+        self.cancel_scan_button=QtWidgets.QPushButton("Cancel scan"); self.cancel_scan_button.clicked.connect(self._cancel_scan)
+        self.statusBar().addPermanentWidget(self.cancel_scan_button); self.cancel_scan_button.hide()
+        self.statusBar().showMessage("Bloch acquisition selected. Start with a low-resolution 2D scan or select Analytical for quick previews.")
 
     def _form_tab(self,title):
         w=QtWidgets.QWidget(); f=QtWidgets.QFormLayout(w); f.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -365,9 +395,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._calibration_identity=ident
             t=timing(p,h)
             mode="2D" if p.is_2d else "3D"
-            self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{mode} ME-GRE\n{len(p.te_ms)} echo(es)")
+            self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{mode} ME-GRE · {h.simulation_engine}\n{len(p.te_ms)} echo(es)")
             self.acquisition_mode.setText("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition")
-            self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · ideal top-hat excitation" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
+            profile="finite RF Bloch profile" if h.simulation_engine=="Bloch" else "ideal top-hat excitation"
+            self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · {profile}" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
             if self.imported is None or self.scanner.phantom.kind=="pd_volume":
                 try:
                     _,stats=shim_fit(p,h,self.scanner.phantom)
@@ -375,15 +406,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 except ValueError as exc:self.shim_info.setText(str(exc))
             else:self.shim_info.setText("Quantitative phantom required.")
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
-            self.scan_time.setText(f"{p.scan_time_s:.1f} s (excludes preparation)")
+            if h.simulation_engine=="Bloch":
+                work=estimate_work(p,h,self.scanner)
+                self.scan_time.setText(f"{work['simulated_time_s']:.2f} s (includes {p.dummy_scans} dummy TRs)")
+                self.work_info.setText(f"≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware; not equal to scan time.")
+            else:
+                self.scan_time.setText(f"{p.scan_time_s:.1f} s (ideal steady state; preparation excluded)")
+                self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
             self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
-            disk,ram=resource_estimate(p,self.scanner)
+            disk,ram=resource_estimate(p,self.scanner,h)
             self.resources.setText(f"Temporary disk: {disk/2**30:.2f} GiB · estimated working RAM: {ram/2**30:.2f} GiB (excluding GUI/OS)")
             r=t["rf"]
             sar="Unavailable (no absorption calibration)" if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
-            warning=coverage_warning(p,self.scanner) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            warning=coverage_warning(p,self.scanner,h) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            if h.simulation_engine=="Analytical" and p.rf_shape not in ("Auto","Rectangular"):
+                warning+=("\n" if warning else "")+"Analytical engine does not model the selected finite RF shape."
             if warning:message+="\n"+warning
             self.validation.setText(message); self.validation.setStyleSheet("color:"+("#ffae91" if t["errors"] else "#edc16e" if warning else "#85d4ba"))
             self._draw_sequence(p,t); self._update_fov(p); self._refresh_views()
@@ -681,13 +720,24 @@ class MainWindow(QtWidgets.QMainWindow):
             if t["coverage_warning"]:
                 answer=QtWidgets.QMessageBox.warning(self,"FOV coverage",t["coverage_warning"]+"\n\nProceed with scan?",QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.Yes)
                 if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
+            if h.simulation_engine=="Bloch":
+                work=estimate_work(p,h,self.scanner)
+                if work["spin_adc_upper"]>1e9:
+                    answer=QtWidgets.QMessageBox.question(self,"Computationally intensive Bloch scan",
+                        f"Up to {work['spin_upper']:,} spins and {work['spin_adc_upper']:.3g} spin/sample contributions before 16-channel summation. "
+                        "A direct 3D scan may take substantially longer than the nominal scanner time. Continue?\n\n"
+                        "For testing, use a small 2D matrix, fewer subvoxel samples or Analytical mode.",
+                        QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.No)
+                    if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
         except Exception as exc:self._error("Cannot scan",exc);return
-        self.progress.setValue(0); self.side_status.setText("Simulating ideal GRE preview…")
+        self.progress.setValue(0); self.side_status.setText(f"Simulating {h.simulation_engine} GRE…")
+        self.cancel_scan_button.setEnabled(True); self.cancel_scan_button.show()
         self.settings.setEnabled(False); self.sidebar.setEnabled(False)
         self.worker=ScanThread(p,h,self.scanner,self)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.completed.connect(self._scan_complete)
         self.worker.failed.connect(lambda msg:self._error("Scan failed",msg))
+        self.worker.cancelled.connect(lambda:self.side_status.setText("Scan cancelled. Previous completed result retained."))
         self.worker.finished.connect(self._scan_finished); self.worker.start()
 
     def _scan_complete(self,result):
@@ -720,12 +770,18 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:self._result_updating=False
         self.export_button.setEnabled(True); self.progress.setValue(100)
         meta=json.loads(str(result["metadata"])); stats=meta["shim"]
-        self.side_status.setText(f"Acquisition complete · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else ""))
+        self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
         if old is not None:old.close()
 
+    def _cancel_scan(self):
+        if self.worker is not None:
+            self.worker.requestInterruption(); self.cancel_scan_button.setEnabled(False)
+            self.side_status.setText("Cancelling at next computation checkpoint…")
+
     def _scan_finished(self):
         worker=self.worker; self.worker=None; self.settings.setEnabled(True); self.sidebar.setEnabled(True)
+        self.cancel_scan_button.hide()
         if worker:worker.deleteLater()
 
     def _plane(self):

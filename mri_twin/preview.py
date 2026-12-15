@@ -13,6 +13,7 @@ from scipy.fft import fftn, ifftn, fftshift, ifftshift
 from .geometry import Scanner
 from .protocol import GAMMA_HZ_T, timing
 from .field_model import maps_at, shim_fit
+from .bloch import direct_encode, estimate_work
 
 
 def loop_field(points,loop):
@@ -45,17 +46,20 @@ def grid_axes(p):
     return [(np.arange(n)-n//2)*f/n+c for n,f,c in zip(p.matrix,p.fov_mm,p.center_mm)]
 
 
-def resource_estimate(p,s):
+def resource_estimate(p,s,h=None):
     n=int(np.prod(p.matrix,dtype=np.int64))
     e=len(p.te_ms); c=s.receive.channels
     # Raw, sensitivities, combined complex, magnitude, phase and tissue labels.
     disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(4 if s.phantom.kind=="pd_volume" else 0))
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
     ram=n*160+128*2**20
+    if h is not None and h.simulation_engine=="Bloch":
+        # Two complex readout kernels for bipolar GRE plus spin and coil arrays.
+        ram+=h.bloch_chunk_spins*(16*p.matrix[0]+32*s.receive.channels+512)
     return disk,ram
 
 
-def coverage_warning(p,s):
+def coverage_warning(p,s,h=None):
     """Warn about cropping in encoded dimensions. No wraparound simulation yet."""
     q=s.phantom
     if hasattr(q,"bounds_mm"):
@@ -69,8 +73,11 @@ def coverage_warning(p,s):
     hi=np.asarray(p.center_mm)+np.asarray(p.fov_mm)/2
     dims=2 if p.is_2d else 3
     axes=["XYZ"[i] for i in range(dims) if lo[i]>bounds[i,0]+1e-6 or hi[i]<bounds[i,1]-1e-6]
-    return ("Phantom extends outside FOV ("+", ".join(axes)+"). Acquisition allowed: tissue is cropped, not aliased/wrapped."
-            if axes else "")
+    if not axes:return ""
+    behavior=("out-of-FOV spins are included; ideal Cartesian encoding can fold signal back (no anti-alias filters)."
+        if h is not None and h.simulation_engine=="Bloch" and h.bloch_support=="Full phantom"
+        else "tissue is cropped, not aliased/wrapped.")
+    return "Phantom extends outside FOV ("+", ".join(axes)+"). Acquisition allowed: "+behavior
 
 
 def validate_preview(p,h,s):
@@ -78,9 +85,15 @@ def validate_preview(p,h,s):
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
         raise ValueError("Inner sphere must be smaller than outer sphere.")
-    t["coverage_warning"]=coverage_warning(p,s)
+    t["coverage_warning"]=coverage_warning(p,s,h)
     if s.phantom.kind=="pd_volume" and h.nucleus!="1H":
         raise ValueError("PD-weighted proton image proxy is only supported for 1H, not 2H tracer imaging.")
+    if h.simulation_engine not in ("Analytical","Bloch") or h.bloch_decay not in ("Effective T2*","Intrinsic T2","Isochromats (T2*)") or h.bloch_support not in ("Prescribed FOV","Full phantom"):
+        raise ValueError("Invalid simulation engine, decay model or support.")
+    if not .1<=h.bloch_rf_step_us<=100 or not 0<=h.bloch_slice_extent<=15 or not 1<=h.bloch_isochromats<=64 or not 256<=h.bloch_chunk_spins<=65536:
+        raise ValueError("Invalid Bloch integration settings.")
+    if h.bloch_decay=="Isochromats (T2*)" and h.bloch_isochromats<3:
+        raise ValueError("Use at least three isochromats for sampled T2* dephasing.")
     if h.supersampling not in (1,2,3,4) or not 2<=h.field_bins<=32:
         raise ValueError("Supersampling must be 1–4 and field bins 2–32.")
     if not 0<h.kspace_fraction_pct<=100 or h.noise_std<0 or h.b1_scale<=0 or h.d2_relative_concentration<0:
@@ -89,7 +102,7 @@ def validate_preview(p,h,s):
         raise ValueError("Unsupported simulation option.")
     if p.is_2d and abs(p.center_mm[2]-s.phantom.center_m[2]*1000)>s.phantom.radius_m*1000+p.fov_mm[2]/2:
         raise ValueError("Slice does not intersect phantom.")
-    disk,ram=resource_estimate(p,s)
+    disk,ram=resource_estimate(p,s,h)
     free=shutil.disk_usage(tempfile.gettempdir()).free
     if disk+256*2**20>free:
         raise ValueError(f"Insufficient temporary disk space: need {disk/2**30:.2f} GiB plus reserve, {free/2**30:.2f} GiB free.")
@@ -153,7 +166,7 @@ def excitation(p,t,df,b1=1.):
     safe=np.where(theta>0,theta,1.)
     ux,uz=angle/safe,detune/safe
     rzz=np.cos(theta)+uz**2*(1-np.cos(theta))
-    mxy=ux*np.sin(theta)+1j*ux*uz*(1-np.cos(theta))
+    mxy=ux*np.sin(theta)-1j*ux*uz*(1-np.cos(theta))
     e1=np.exp(-p.tr_ms*1e-3/t["t1_s"])
     mz=(1-e1)/(1-e1*rzz)*t["pd"]
     return mz*mxy
@@ -162,7 +175,7 @@ def excitation(p,t,df,b1=1.):
 def tissue_signal(p,t,time_s):
     elapsed=np.asarray(time_s)-p.rf_ms*.5e-3
     df=t["offset_hz"]
-    return excitation(p,t,df)*np.exp(-elapsed/t["t2star_s"]+2j*np.pi*df*elapsed)
+    return excitation(p,t,df)*np.exp(-elapsed/t["t2star_s"]-2j*np.pi*df*elapsed)
 
 
 def fft_engine(mode):
@@ -238,9 +251,9 @@ def acquire(p,h,s=None,progress=lambda x:None):
             pre[:,:,sl]=a; post[:,:,sl]=b; b1[:,:,sl]=c
             if (total>0).any():
                 fmin=min(fmin,float(b[total>0].min())); fmax=max(fmax,float(b[total>0].max()))
-        if not np.isfinite(fmin):raise ValueError("No tissue sampled in FOV; adjust slice position or resolution.")
+        if not np.isfinite(fmin):raise ValueError("No tissue sampled in nominal FOV; adjust slice position or resolution.")
         centers=np.linspace(fmin,fmax,h.field_bins) if fmax-fmin>1e-5 else np.array([fmin])
-        freq_index=None if len(centers)==1 else np.clip((post-fmin)/(centers[1]-centers[0]),0,len(centers)-1)
+        freq_index=None if h.simulation_engine=="Bloch" or len(centers)==1 else np.clip((post-fmin)/(centers[1]-centers[0]),0,len(centers)-1)
         sens=out.allocate("receive_sensitivity",(nc,*shape),np.complex64)
         scale=0.
         for i,loop in enumerate(s.receive.loops()):
@@ -287,46 +300,49 @@ def acquire(p,h,s=None,progress=lambda x:None):
         rng=np.random.default_rng(h.seed)
         sigma=h.noise_std*np.sqrt(np.prod(shape)/p.averages)
         constant_b1=h.b1_x_pct==0
-        # Frequency interpolation between neighbouring bins; captures B0-dependent
-        # RF response, echo phase, and readout distortion without per-spin ADC loops.
+        bloch_meta=None
+        if h.simulation_engine=="Bloch":
+            bloch_meta=direct_encode(raw,p,h,s,tissues,fit,scale,progress)
+            backend=bloch_meta["backend"]
         for c in range(nc):
-            raw[:,c]=0
-            for j,tissue in enumerate(tissues):
-                density=fractions[j] if pd_map is None else pd_map
-                if tissue["pd"]==0 or not np.any(density):continue
-                delta=tissue["offset_hz"]-h.uniform_b0_offset_hz
-                if freq_index is None:
-                    # Uniform B0: one FFT per tissue/channel for all echoes.
-                    freq=float(centers[0])+delta
-                    ex=excitation(p,tissue,freq,h.b1_scale if constant_b1 else b1)
-                    base=transform((sens[c]*density*ex).astype(np.complex64,copy=False))
-                    for e in range(ne):
-                        elapsed=adc_times[e]-p.rf_ms*.5e-3
-                        decay=np.exp(-elapsed/tissue["t2star_s"]+2j*np.pi*freq*elapsed).astype(np.complex64)
-                        raw[e,c]+=base*decay[:,None,None]
-                    del base
-                else:
-                    # Evaluate excitation and echo-centre phase at the actual
-                    # voxel frequency. Bin interpolation is used ONLY during
-                    # the short readout, avoiding artificial long-TE decay.
-                    df=post+delta
-                    ex=excitation(p,tissue,df,h.b1_scale if constant_b1 else b1)
-                    source=(sens[c]*density*ex).astype(np.complex64,copy=False)
-                    del ex
-                    for e,te in enumerate(p.te_ms):
-                        elapsed=adc_times[e]-p.rf_ms*.5e-3
-                        center_elapsed=te*1e-3-p.rf_ms*.5e-3
-                        src=source*np.exp(2j*np.pi*df*center_elapsed).astype(np.complex64)
-                        for k,center in enumerate(centers):
-                            weight=np.maximum(0.,1-np.abs(freq_index-k))
-                            freq=float(center)+delta
-                            base=transform(src*weight)
-                            decay=np.exp(-elapsed/tissue["t2star_s"]+
-                                2j*np.pi*freq*(adc_times[e]-te*1e-3)).astype(np.complex64)
+            if h.simulation_engine=="Analytical":
+                raw[:,c]=0
+                for j,tissue in enumerate(tissues):
+                    density=fractions[j] if pd_map is None else pd_map
+                    if tissue["pd"]==0 or not np.any(density):continue
+                    delta=tissue["offset_hz"]-h.uniform_b0_offset_hz
+                    if freq_index is None:
+                        # Uniform B0: one FFT per tissue/channel for all echoes.
+                        freq=float(centers[0])+delta
+                        ex=excitation(p,tissue,freq,h.b1_scale if constant_b1 else b1)
+                        base=transform((sens[c]*density*ex).astype(np.complex64,copy=False))
+                        for e in range(ne):
+                            elapsed=adc_times[e]-p.rf_ms*.5e-3
+                            decay=np.exp(-elapsed/tissue["t2star_s"]-2j*np.pi*freq*elapsed).astype(np.complex64)
                             raw[e,c]+=base*decay[:,None,None]
-                            del base,weight
-                        del src
-                    del source,df
+                        del base
+                    else:
+                        # Evaluate excitation and echo-centre phase at the actual
+                        # voxel frequency. Bin interpolation is used ONLY during
+                        # the short readout, avoiding artificial long-TE decay.
+                        df=post+delta
+                        ex=excitation(p,tissue,df,h.b1_scale if constant_b1 else b1)
+                        source=(sens[c]*density*ex).astype(np.complex64,copy=False)
+                        del ex
+                        for e,te in enumerate(p.te_ms):
+                            elapsed=adc_times[e]-p.rf_ms*.5e-3
+                            center_elapsed=te*1e-3-p.rf_ms*.5e-3
+                            src=source*np.exp(-2j*np.pi*df*center_elapsed).astype(np.complex64)
+                            for k,center in enumerate(centers):
+                                weight=np.maximum(0.,1-np.abs(freq_index-k))
+                                freq=float(center)+delta
+                                base=transform(src*weight)
+                                decay=np.exp(-elapsed/tissue["t2star_s"]
+                                    -2j*np.pi*freq*(adc_times[e]-te*1e-3)).astype(np.complex64)
+                                raw[e,c]+=base*decay[:,None,None]
+                                del base,weight
+                            del src
+                        del source,df
             for e in range(ne):
                 k=raw[e,c]
                 k*=ghost[None,:,None]
@@ -336,7 +352,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
                 image=transform(k*window,inverse=True)
                 combined[e]+=np.conj(sens[c])*image
                 del image
-            progress(30+int(60*(c+1)/nc))
+            progress((90+int(9*(c+1)/nc)) if bloch_meta is not None else (30+int(60*(c+1)/nc)))
         mag=out.allocate("magnitude",(ne,*shape),np.float32)
         phase=out.allocate("phase_rad",(ne,*shape),np.float32)
         for e in range(ne):
@@ -350,15 +366,17 @@ def acquire(p,h,s=None,progress=lambda x:None):
             metadata=np.array(json.dumps({"protocol":asdict(p),"hardware":asdict(h),
             "phantom":s.phantom.metadata() if s.phantom.kind=="pd_volume" else asdict(s.phantom),
             "coverage_warning":t["coverage_warning"],"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
-            "frequency_bins_hz":centers.tolist(),
-            "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if len(centers)>1 else 0.,
+            "frequency_bins_hz":centers.tolist() if bloch_meta is None else [],
+            "engine":h.simulation_engine,"bloch":bloch_meta,
+            "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if bloch_meta is None and len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
-            "model":"ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive",
+            "model":("event-driven Bloch GRE; finite RF; explicit spin positions; persistent magnetization; direct ADC; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
             "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT; fractions tissue,x,y,z",
             "receive_map":"shared maximum within object; excluded within 1.2 mm of ideal filament; no loading",
-            "phase":"Mplus=Mx+iMy; positive phase for positive frequency offset",
+            "phase":"Mplus=Mx+iMy; negative phase for positive frequency offset and positive gradients; v0.5 changed analytical offset convention",
             "noise":"complex Gaussian; std per real/imag component in image-equivalent single-coil arbitrary units",
             "truncation":"retrospective central Cartesian support; scan time unchanged; Hann reconstruction only",
+            "maps":"voxel-centre B0/B1/Rx and nominal FOV tissue fractions, not excited-volume masks; direct encoding evaluates field and coil at spin positions",
             "d2":"relative aqueous tracer concentration only; no metabolic spectrum or absolute nuclear sensitivity"})))
         for a in out.values():
             if isinstance(a,np.memmap):a.flush()

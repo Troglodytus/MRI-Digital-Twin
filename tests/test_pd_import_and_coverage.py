@@ -59,3 +59,21 @@ def test_pd_proxy_preserves_intensity_ratio(tmp_path):
         assert np.isfinite(out["complex_image"]).all()
         assert json.loads(str(out["metadata"]))["phantom"]["kind"]=="pd_volume"
     finally:out.close()
+
+
+
+def test_tiny_quaternion_retry_and_restore(tmp_path,monkeypatch):
+    path=tmp_path/"roundoff.nii"
+    nib.save(nib.Nifti1Image(np.ones((5,5,5),np.float32),np.eye(4)),path)
+    real=nib.load
+    original=nib.Nifti1Header.quaternion_threshold
+    calls=[]
+    def load_with_roundoff(*args,**kwargs):
+        calls.append(nib.Nifti1Header.quaternion_threshold)
+        if len(calls)==1:raise ValueError("w2 should be positive, but is -4.5e-17")
+        return real(*args,**kwargs)
+    monkeypatch.setattr(nib,"load",load_with_roundoff)
+    model=load_nifti(path)
+    assert "roundoff tolerated" in model.description
+    assert len(calls)==2
+    assert nib.Nifti1Header.quaternion_threshold==original

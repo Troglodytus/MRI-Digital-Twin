@@ -5,6 +5,9 @@ are retained in the result. Import placement is a separate translation.
 """
 from dataclasses import dataclass
 from pathlib import Path
+from functools import wraps
+import re
+from threading import RLock
 import numpy as np
 import nibabel as nib
 import pyvista as pv
@@ -40,6 +43,35 @@ def load_mesh(path: str | Path, unit: str = "mm") -> ImportedModel:
         translation_mm=offset)
 
 
+_QUATERNION_LOCK=RLock()
+
+
+def _retry_quaternion(fn):
+    """Retry only tiny negative w² roundoff, preserving affine and source file."""
+    @wraps(fn)
+    def wrapped(*args,**kwargs):
+        with _QUATERNION_LOCK:
+            try:return fn(*args,**kwargs)
+            except ValueError as exc:
+                match=re.search(r"w2 should be positive, but (?:is|its)\s+([-+0-9.eE]+)",str(exc))
+                if not match:raise
+                try:w2=float(match.group(1))
+                except ValueError:raise exc
+                if not -1e-6<=w2<0:raise
+                classes=(nib.Nifti1Header,nib.Nifti2Header)
+                original=[cls.quaternion_threshold for cls in classes]
+                try:
+                    for cls in classes:cls.quaternion_threshold=-1e-6
+                    result=fn(*args,**kwargs)
+                    if isinstance(result,ImportedModel):
+                        result.description+="; tiny qform quaternion roundoff tolerated"
+                    return result
+                finally:
+                    for cls,threshold in zip(classes,original):cls.quaternion_threshold=threshold
+    return wrapped
+
+
+@_retry_quaternion
 def nifti_frames(path):
     """Return selectable fourth-axis frame count; singleton trailing axes are allowed."""
     image=nib.load(str(path))
@@ -50,6 +82,7 @@ def nifti_frames(path):
     return shape[3] if len(shape)==4 else 1
 
 
+@_retry_quaternion
 def load_nifti(path: str | Path, frame: int | None = None) -> ImportedModel:
     path=Path(path)
     source=nib.load(str(path))
