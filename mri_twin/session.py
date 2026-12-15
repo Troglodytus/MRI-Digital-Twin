@@ -13,6 +13,12 @@ def write_session(path,p,h,phantom,view,preset,auto_field):
         import os
         try:spec["path"]=os.path.relpath(spec["path"],path.parent)
         except ValueError:spec["path"]=str(Path(spec["path"]).resolve())
+    if "fraction_paths" in spec:
+        import os
+        def relative(x):
+            try:return os.path.relpath(x,path.parent)
+            except ValueError:return str(Path(x).resolve())
+        spec["fraction_paths"]=[relative(x) for x in spec["fraction_paths"]]
     doc=dict(schema=1,kind="MRI Digital Twin session",protocol=asdict(p),hardware=asdict(h),
              phantom=spec,view=view,preset=preset,auto_field=bool(auto_field))
     tmp=path.with_suffix(path.suffix+".tmp")
@@ -34,4 +40,7 @@ def read_session(path):
     if spec["kind"] in ("volume","mesh"):
         spec["path"]=str((path.parent/spec["path"]).resolve())
         if not Path(spec["path"]).is_file():raise FileNotFoundError(f"Session phantom missing: {spec['path']}")
+    if "fraction_paths" in spec:
+        spec["fraction_paths"]=[str((path.parent/x).resolve()) for x in spec["fraction_paths"]]
+        if any(not Path(x).is_file() for x in spec["fraction_paths"]):raise FileNotFoundError("Session tissue probability map missing.")
     return p,h,spec,doc["view"],doc.get("preset","ME-GRE"),bool(doc.get("auto_field",True))

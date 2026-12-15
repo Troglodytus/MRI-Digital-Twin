@@ -10,7 +10,7 @@ from pathlib import Path
 import json
 import numpy as np
 from dataclasses import asdict,replace
-from .bloch import backend,to_host,spin_chunks,sampling_axes
+from .bloch import backend,to_host,spin_chunks,sampling_axes,spin_chunk_size
 from .field_model import shim_fit
 
 
@@ -147,7 +147,7 @@ def simulate_pulseq(path,folder,p,h,s,progress=lambda n:None):
     raw=np.lib.format.open_memmap(folder/"raw_adc.npy",mode="w+",dtype=np.complex64,shape=(nc,ns))
     raw[:]=0
     axes=sampling_axes(p,h,s); iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
-    chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes])/max(1,h.bloch_chunk_spins//iso))))
+    chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes])/spin_chunk_size(h,s))))
     count=0; scale=0.
     try:
         # Absolute quasi-static T/A weighting, normalized only at end.

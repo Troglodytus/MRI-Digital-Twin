@@ -16,7 +16,7 @@ from scipy.ndimage import map_coordinates
 
 from .geometry import Scanner, WaterSphere
 from .importers import load_mesh, load_nifti, nifti_frames
-from .pd_volume import PDVolume
+from .pd_volume import PDVolume, discover_icbm_maps
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
 from .preview import acquire, validate_preview, resource_estimate, coverage_warning
 from .bloch import estimate_work, ScanCancelled
@@ -137,13 +137,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.6")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.7")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.6"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.7"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -334,6 +334,9 @@ class MainWindow(QtWidgets.QMainWindow):
         compute=self._form_tab("Simulation / Compute")
         engine=QtWidgets.QComboBox(); engine.addItems(["Bloch","Analytical"])
         self._add(compute,self.hwidgets,"simulation_engine","Acquisition engine",engine)
+        encoding=QtWidgets.QComboBox();encoding.addItems(["Steady-state FFT","Direct"])
+        self._add(compute,self.hwidgets,"bloch_encoding","Bloch encoding",encoding)
+        self._add(compute,self.hwidgets,"bloch_readout_nodes","Max readout interpolation nodes",integer(2,65,17))
         self._add(compute,self.hwidgets,"supersampling","Subvoxel samples per axis",integer(1,4,2))
         self._add(compute,self.hwidgets,"field_bins","B0 interpolation bins (analytical only)",integer(2,32,8))
         gpu=QtWidgets.QComboBox(); gpu.addItems(["Auto","CPU","CUDA"])
@@ -347,7 +350,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(compute,self.hwidgets,"bloch_support","Encoded spin support (Bloch)",support)
         self._add(compute,self.hwidgets,"bloch_chunk_spins","Spin batch size",integer(256,65536,16384))
         self.work_info=QtWidgets.QLabel(); self.work_info.setWordWrap(True); compute.addRow("Bloch workload",self.work_info)
-        hint=QtWidgets.QLabel("Direct Bloch sums ADC from all spins, not forward FFT. CUDA uses optional CuPy for spin propagation and ADC. Field sampling remains CPU. Start with a low-resolution 2D scan."); hint.setWordWrap(True); compute.addRow(hint)
+        hint=QtWidgets.QLabel("Steady-state FFT: finite RF Bloch with ideal transverse reset; no preparation transients or imperfect spoiling. GRE/SE only; EPI uses direct ADC. Direct retains actual TR history. CUDA optional."); hint.setWordWrap(True); compute.addRow(hint)
 
         sar=self._form_tab("RF / SAR")
         self._add(sar,self.hwidgets,"absorption_w_per_ut2","Absorbed RF calibration (W/µT²)",spin(0,100000,0,.1,5))
@@ -419,7 +422,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.current_preset=name
             if q.family!="GRE":
                 self.hwidgets["simulation_engine"].setCurrentText("Bloch")
-                if q.family=="Spin Echo":self.hwidgets["bloch_decay"].setCurrentText("Isochromats (T2*)")
+                if q.family=="Spin Echo":self.hwidgets["bloch_decay"].setCurrentText("Intrinsic T2")
+                else:self.hwidgets["bloch_decay"].setCurrentText("Effective T2*")
+            elif q.family=="GRE":self.hwidgets["bloch_decay"].setCurrentText("Effective T2*")
             self._apply_protocol(q)
             self.side_status.setText(f"Loaded {name} example at {h.b0_t:g} T. Geometry and timing editable.")
         except Exception as exc:self._error("Preset",exc)
@@ -441,7 +446,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for k in ("carrier_offset_hz","uniform_b0_offset_hz","absorption_w_per_ut2",
                       "shim_zero_ppm","shim_x_ppm","shim_y_ppm","shim_z_ppm","shim_z2_ppm","shim_xy_ppm"):
                 self.hwidgets[k].setValue(0)
-            if self.scanner.phantom.kind=="pd_volume":
+            if self.scanner.phantom.kind=="pd_volume" and not self.scanner.phantom.heterogeneous:
                 t1,t2,t2s=relaxation_defaults(h.b0_t)
                 self.scanner=replace(self.scanner,phantom=replace(self.scanner.phantom,t1_s=t1,t2_s=t2,t2star_s=t2s))
                 self.model_info.setText(f"{self.imported.name}\nRelative PD proxy · T1 {t1*1000:g}, T2 {t2*1000:g}, T2* {t2s*1000:g} ms")
@@ -479,8 +484,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
             if h.simulation_engine=="Bloch":
                 work=estimate_work(p,h,self.scanner)
-                self.scan_time.setText(f"{work['simulated_time_s']:.2f} s (includes {p.dummy_scans} dummy TRs)")
-                self.work_info.setText(f"≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware; not equal to scan time.")
+                self.scan_time.setText(f"{work['simulated_time_s']:.2f} s nominal scanner time (dummy TRs included; FFT mode assumes steady state)")
+                self.work_info.setText((f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
             else:
                 self.scan_time.setText(f"{p.scan_time_s:.1f} s (ideal steady state; preparation excluded)")
                 self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
@@ -492,6 +497,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
             warning=coverage_warning(p,self.scanner,h) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            if h.simulation_engine=="Bloch" and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+                warning+=("\n" if warning else "")+"FFT Bloch assumes periodic steady state and complete transverse reset; ignores dummy scans and imperfect spoiling."
             if p.family=="Spin Echo" and h.bloch_decay=="Effective T2*":
                 warning+=("\n" if warning else "")+"SE: effective T2* is irreversible; use Intrinsic T2 or Isochromats to model refocusing."
             if h.simulation_engine=="Analytical" and p.family!="GRE":
@@ -696,6 +703,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.scanner.phantom.kind!="pd_volume":
             self._error("Relaxation","Load an imported NIfTI as a PD proxy first.");return
         q=self.scanner.phantom
+        if q.heterogeneous:
+            self._error("Relaxation","This phantom uses separate CSF, GM and WM properties, not uniform relaxation. Select Field-dependent or Fixed 3T in General / System.");return
         d=QtWidgets.QDialog(self);d.setWindowTitle("Uniform PD proxy relaxation")
         f=QtWidgets.QFormLayout(d); ws=[]
         for label,val in zip(("T1 (ms)","T2 (ms)","T2* (ms)"),(q.t1_s,q.t2_s,q.t2star_s)):
@@ -709,8 +718,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.model_info.setText(f"{self.imported.name}\nRelative PD proxy · T1 {t1*1000:g}, T2 {t2*1000:g}, T2* {t2s*1000:g} ms")
         self._settings_changed()
 
-    def _choose_pd_proxy(self,model):
+    def _choose_pd_proxy(self,model,source=None):
         if model.kind!="volume":return None
+        paths=discover_icbm_maps(source["path"]) if source and source.get("path") else None
+        if paths:
+            answer=QtWidgets.QMessageBox.question(self,"ICBM152 tissue probability maps detected",
+                "Matching CSF, GM and WM maps found. Use a spatially heterogeneous tissue phantom?\n\n"
+                "Yes: separate tissue spin populations with representative PD/T1/T2/T2* (recommended for contrast). PD-weighted image is used for planning only.\n"
+                "No: continue to uniform PD proxy options.",QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.Yes)
+            if answer==QtWidgets.QMessageBox.StandardButton.Yes:
+                return PDVolume.from_model(model,*relaxation_defaults(self._hardware().b0_t)).with_tissue_maps(model,paths)
         answer=QtWidgets.QMessageBox.question(self,"Use image as relative proton density?",
             "Load for planning only, or use intensity as a relative proton-density proxy for H1 GRE?\n\n"
             "A PD-weighted MRI is not a quantitative PD map. Coil shading and acquisition contrast may be present. "
@@ -738,6 +755,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if restore:
                 vals=source.get("relaxation_s")
                 restored_proxy=PDVolume.from_model(model,*vals) if vals is not None else None
+                if restored_proxy is not None and source.get("fraction_paths"):
+                    restored_proxy=restored_proxy.with_tissue_maps(model,source["fraction_paths"])
             if model.kind=="mesh":actor=self.plotter.add_mesh(model.dataset,color="#55c8ef",opacity=alpha,smooth_shading=True,reset_camera=False)
             else:
                 # A GPU/VTK volume-rendering error must not prevent use of
@@ -760,12 +779,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
             QtWidgets.QApplication.restoreOverrideCursor()
             try:
-                proxy=restored_proxy if restore else self._choose_pd_proxy(model)
+                proxy=restored_proxy if restore else self._choose_pd_proxy(model,source)
                 if proxy is not None:
                     self.scanner=replace(self.scanner,phantom=proxy)
-                    self.model_info.setText(f"{model.name}\n{model.description}\nRelative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms")
+                    self.model_info.setText(f"{model.name}\n{model.description}\n"+("ICBM tissue model · separate CSF / GM / WM populations" if proxy.heterogeneous else f"Relative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms"))
                     self._settings_changed()
-                    self.side_status.setText("PD proxy ready for H1 scan. Run localizer if needed.")
+                    self.side_status.setText("Heterogeneous brain phantom ready." if proxy.heterogeneous else "PD proxy ready for H1 scan. Run localizer if needed.")
             except Exception as exc:
                 if restore:raise
                 self._error("PD proxy unavailable; planning image retained",exc)
@@ -836,6 +855,8 @@ class MainWindow(QtWidgets.QMainWindow):
             spec=dict(self.phantom_source)
             if self.scanner.phantom.kind=="pd_volume":
                 q=self.scanner.phantom; spec["relaxation_s"]=[q.t1_s,q.t2_s,q.t2star_s]
+                if q.heterogeneous:spec["fraction_paths"]=list(q.fraction_paths)
+                else:spec.pop("fraction_paths",None)
             elif self.imported is not None:spec.pop("relaxation_s",None)
             view=dict(slices={str(k):w.value() for k,(_,_,_,w) in self.planning.items()},
                 bore=self.bore_check.isChecked(),coils=self.coil_check.isChecked(),labels=self.label_check.isChecked(),
@@ -906,7 +927,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
             if h.simulation_engine=="Bloch":
                 work=estimate_work(p,h,self.scanner)
-                if work["spin_adc_upper"]>1e9:
+                if (h.bloch_encoding=="Direct" or p.family=="EPI") and work["spin_adc_upper"]>1e9:
                     answer=QtWidgets.QMessageBox.question(self,"Computationally intensive Bloch scan",
                         f"Up to {work['spin_upper']:,} spins and {work['spin_adc_upper']:.3g} spin/sample contributions before 16-channel summation. "
                         "A direct 3D scan may take substantially longer than the nominal scanner time. Continue?\n\n"
@@ -954,7 +975,7 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:self._result_updating=False
         self.export_button.setEnabled(True); self.progress.setValue(100)
         meta=json.loads(str(result["metadata"])); stats=meta["shim"]
-        self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else ""))
+        self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else "") + ("\nReadout interpolation bound is large; increase max readout nodes or use Direct." if (meta.get("bloch") or {}).get("readout_interpolation_bound",0)>.02 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
         if old is not None:old.close()
 
@@ -1039,7 +1060,11 @@ class MainWindow(QtWidgets.QMainWindow):
             xyz=r["affine_mm"]@np.array([*idx,1.])
             location=f"Voxel {idx} | scanner (mm): ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f})"
             tissue={0:"air/background",1:"water / CSF",2:"fat-like",3:"gray matter-like",4:"white matter-like"}.get(int(r["tissue_labels"][idx]),"unknown")
-            if "relative_pd_map" in r:tissue=f"PD proxy {r['relative_pd_map'][idx]:.4f}"
+            if "relative_pd_map" in r:
+                if len(r["tissue_fractions"])==3:
+                    f=r["tissue_fractions"][(slice(None),*idx)]
+                    tissue+=f" · CSF/GM/WM {f[0]:.2f}/{f[1]:.2f}/{f[2]:.2f}"
+                else:tissue=f"PD proxy {r['relative_pd_map'][idx]:.4f}"
             val=r["complex_image"][(e,*idx)]; coil=sens[idx]
             lines=[location+f" | {tissue} | B0 {r['b0_post_hz'][idx]:+.3f} Hz · B1 scale {r['b1_scale_map'][idx]:.3f}",
                    f"Selected echo: |M|={abs(val):.6g} a.u. · phase={np.angle(val):.5f} rad · Rx {c+1}: |C|={abs(coil):.5g}, phase={np.angle(coil):.5f} rad",

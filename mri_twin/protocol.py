@@ -55,6 +55,8 @@ class Hardware:
     bloch_decay: str = "Effective T2*"
     bloch_support: str = "Prescribed FOV"
     bloch_chunk_spins: int = 16384
+    bloch_encoding: str = "Direct"
+    bloch_readout_nodes: int = 17
 
     @property
     def gamma_hz_t(self):

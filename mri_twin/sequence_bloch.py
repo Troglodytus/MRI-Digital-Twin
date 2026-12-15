@@ -5,7 +5,7 @@ intervals integrate gradients exactly; each actual ADC line sums spin signals.
 """
 import numpy as np
 from .bloch import (backend,to_host,rf_operator,apply_rf,gradient_integral,
-                    sampling_axes,spin_chunks,line_order,rf_phase,estimate_work)
+                    sampling_axes,spin_chunks,line_order,rf_phase,estimate_work,spin_chunk_size)
 from .protocol import timing
 
 
@@ -25,7 +25,7 @@ def encode_events(raw,p,h,s,tissues,fit,scale,progress):
     ntr=p.dummy_scans+len(order)*p.averages
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
     axes=sampling_axes(p,h,s)
-    chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes])/max(1,h.bloch_chunk_spins//iso))))
+    chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes])/spin_chunk_size(h,s))))
     raw[:]=0; count=0; steps=[]
     def integral(at):return gradient_integral(t["waves"],at)
     for batch,group in enumerate(spin_chunks(p,h,s,tissues,fit)):

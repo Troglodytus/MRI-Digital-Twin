@@ -14,6 +14,7 @@ from .geometry import Scanner
 from .protocol import GAMMA_HZ_T, timing
 from .field_model import maps_at, shim_fit
 from .bloch import direct_encode, estimate_work
+from .fast_bloch import encode_steady
 
 
 def loop_field(points,loop):
@@ -50,12 +51,16 @@ def resource_estimate(p,s,h=None):
     n=int(np.prod(p.matrix,dtype=np.int64))
     e=len(p.te_ms); c=s.receive.channels
     # Raw, sensitivities, combined complex, magnitude, phase and tissue labels.
-    disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(4 if s.phantom.kind=="pd_volume" else 0))
+    disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(12 if getattr(s.phantom,"heterogeneous",False) else 4 if s.phantom.kind=="pd_volume" else 0))
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
     ram=n*160+128*2**20
     if h is not None and h.simulation_engine=="Bloch":
         # Two complex readout kernels for bipolar GRE plus spin and coil arrays.
         ram+=h.bloch_chunk_spins*(16*p.matrix[0]+32*s.receive.channels+512+(8*p.matrix[1] if p.family=="EPI" else 0))
+    if h is not None and h.simulation_engine=="Bloch" and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+        spins=estimate_work(p,h,s)["spin_upper"]
+        fine=n*h.supersampling**(2 if p.is_2d else 3)
+        ram+=spins*(160+24*e)+fine*48
     return disk,ram
 
 
@@ -89,6 +94,8 @@ def validate_preview(p,h,s):
     t["coverage_warning"]=coverage_warning(p,s,h)
     if s.phantom.kind=="pd_volume" and h.nucleus!="1H":
         raise ValueError("PD-weighted proton image proxy is only supported for 1H, not 2H tracer imaging.")
+    if h.bloch_encoding not in ("Direct","Steady-state FFT") or not 2<=h.bloch_readout_nodes<=65:
+        raise ValueError("Invalid Bloch encoding settings.")
     if h.tissue_defaults not in ("Field-dependent","Fixed 3T"):raise ValueError("Invalid tissue defaults mode.")
     if h.simulation_engine not in ("Analytical","Bloch") or h.bloch_decay not in ("Effective T2*","Intrinsic T2","Isochromats (T2*)") or h.bloch_support not in ("Prescribed FOV","Full phantom"):
         raise ValueError("Invalid simulation engine, decay model or support.")
@@ -143,12 +150,14 @@ def tissue_parameters(s,h):
     df=h.uniform_b0_offset_hz-h.carrier_offset_hz
     tissues=[dict(label=1,name="water / CSF",pd=q.proton_density,t1_s=q.t1_s,
                   t2_s=q.t2_s,t2star_s=getattr(q,"t2star_s",q.t2_s),offset_hz=df)]
-    if q.kind=="pd_volume":tissues[0]["name"]="PD proxy / uniform relaxation"
+    if q.kind=="pd_volume":
+        if q.heterogeneous:tissues[0].update(name="CSF",pd=1.,t1_s=4.,t2_s=2.,t2star_s=.5)
+        else:tissues[0]["name"]="PD proxy / uniform relaxation"
     if q.inner_radius_m>0 or q.kind=="brain":
         tissues.append(dict(label=2,name="fat-like",pd=q.fat_proton_density,t1_s=q.fat_t1_s,
                       t2_s=q.fat_t2_s,t2star_s=q.fat_t2star_s,
                       offset_hz=df+q.fat_shift_ppm*1e-6*h.larmor_hz))
-    if q.kind=="brain":
+    if q.kind=="brain" or getattr(q,"heterogeneous",False):
         tissues.extend([dict(label=3,name="gray matter-like",pd=.82,t1_s=1.35,t2_s=.09,t2star_s=.055,offset_hz=df),
                         dict(label=4,name="white matter-like",pd=.70,t1_s=.85,t2_s=.075,t2star_s=.040,offset_hz=df)])
     if h.tissue_defaults=="Field-dependent" and h.nucleus=="1H":
@@ -225,6 +234,11 @@ def occupancy(axes,p,s,sl,tissues,h,return_pd=False):
             for dz in offsets:
                 shift=np.asarray([dx,dy,dz])*p.voxel_mm
                 points=(xyz+shift)*1e-3
+                if getattr(s.phantom,"heterogeneous",False):
+                    f=s.phantom.fractions_at(points)
+                    count+=np.moveaxis(f,-1,0)
+                    if return_pd:pd+=f@np.array([1.,.82,.70],np.float32)
+                    continue
                 if return_pd:
                     values=s.phantom.pd_at(points)
                     pd+=values; labels=(values>0).astype(np.uint8)
@@ -327,13 +341,15 @@ def acquire(p,h,s=None,progress=lambda x:None):
         constant_b1=h.b1_x_pct==0
         bloch_meta=None
         if h.simulation_engine=="Bloch":
-            bloch_meta=direct_encode(raw,p,h,s,tissues,fit,scale,progress)
+            if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+                bloch_meta=encode_steady(raw,p,h,s,tissues,fit,scale,progress)
+            else:bloch_meta=direct_encode(raw,p,h,s,tissues,fit,scale,progress)
             backend=bloch_meta["backend"]
         for c in range(nc):
             if h.simulation_engine=="Analytical":
                 raw[:,c]=0
                 for j,tissue in enumerate(tissues):
-                    density=fractions[j] if pd_map is None else pd_map
+                    density=fractions[j] if pd_map is None or getattr(s.phantom,"heterogeneous",False) else pd_map
                     if tissue["pd"]==0 or not np.any(density):continue
                     delta=tissue["offset_hz"]-h.uniform_b0_offset_hz
                     if freq_index is None:
@@ -395,7 +411,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
             "engine":h.simulation_engine,"bloch":bloch_meta,
             "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if bloch_meta is None and len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
-            "model":(f"event-driven Bloch {p.family}; finite RF; explicit spin positions; persistent magnetization; direct ADC; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
+            "model":(f"Bloch {p.family}; finite RF; explicit spin positions; "+bloch_meta["adc_generation"]+"; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
             "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT; fractions tissue,x,y,z",
             "receive_map":"shared maximum within object; excluded within 1.2 mm of ideal filament; no loading",
             "phase":"Mplus=Mx+iMy; negative phase for positive frequency offset and positive gradients; v0.5 changed analytical offset convention",

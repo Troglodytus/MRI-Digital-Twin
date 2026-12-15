@@ -215,7 +215,7 @@ class PulseqDialog(QtWidgets.QDialog):
         n,total=verified
         h=replace(self.h,bloch_support="Full phantom",bloch_slice_extent=0)
         axes=sampling_axes(self.p,h,self.s)
-        spins=int(np.prod([len(a) for a in axes],dtype=np.int64))*(h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1)
+        spins=int(np.prod([len(a) for a in axes],dtype=np.int64))*(h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1)*(3 if getattr(self.s.phantom,"heterogeneous",False) else 1)
         answer=QtWidgets.QMessageBox.question(self,"Direct raw acquisition",
             f"Up to {spins:,} spin samples × {n:,} ADC samples × {self.s.receive.channels} coils. "
             f"File duration {total:.3g} s; numerical simulation can be much longer. Continue?",

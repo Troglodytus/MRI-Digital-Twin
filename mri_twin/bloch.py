@@ -151,10 +151,16 @@ def sampling_axes(p,h,s):
     return result
 
 
+def spin_chunk_size(h,s):
+    iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
+    pools=3 if getattr(s.phantom,"heterogeneous",False) else 1
+    return max(1,h.bloch_chunk_spins//(iso*pools))
+
+
 def estimate_work(p,h,s):
     axes=sampling_axes(p,h,s)
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
-    upper=int(np.prod([len(a) for a in axes],dtype=np.int64))*iso
+    upper=int(np.prod([len(a) for a in axes],dtype=np.int64))*iso*(3 if getattr(s.phantom,"heterogeneous",False) else 1)
     lines=p.shots_per_average*p.averages
     adc=p.matrix[1]*p.matrix[2]*p.averages*p.matrix[0]*len(p.te_ms)
     return dict(spin_upper=upper,tr_count=lines+p.dummy_scans,adc_count=adc,
@@ -167,15 +173,23 @@ def spin_chunks(p,h,s,tissues,fit):
     total=int(np.prod(shape,dtype=np.int64))
     if total==0:return
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
-    chunk=max(1,h.bloch_chunk_spins//iso)
+    chunk=spin_chunk_size(h,s)
     table={t["label"]:t for t in tissues}
     for first in range(0,total,chunk):
         flat=np.arange(first,min(total,first+chunk),dtype=np.int64)
         ind=np.unravel_index(flat,shape)
         xyz=np.column_stack([a[i] for a,i in zip(axes,ind)])
-        labels=s.phantom.tissue_labels(xyz*1e-3)
-        valid=labels>0
-        xyz=xyz[valid]; labels=labels[valid]
+        mixed=getattr(s.phantom,"heterogeneous",False)
+        if mixed:
+            f=s.phantom.fractions_at(xyz*1e-3)
+            row,pool=np.nonzero(f>0)
+            xyz=xyz[row]; labels=np.array([1,3,4],np.uint8)[pool]
+            weights=f[row,pool]
+        else:
+            labels=s.phantom.tissue_labels(xyz*1e-3)
+            valid=labels>0
+            xyz=xyz[valid]; labels=labels[valid]
+            weights=1.
         if not len(labels):yield None;continue
         density=np.zeros(len(labels),np.float32)
         t1=np.ones(len(labels),np.float32); t2=t1.copy(); t2star=t1.copy()
@@ -185,7 +199,8 @@ def spin_chunks(p,h,s,tissues,fit):
             density[m]=t["pd"]
             t1[m]=t["t1_s"]; t2[m]=t["t2_s"]; t2star[m]=t["t2star_s"]
             delta[m]=t["offset_hz"]-h.uniform_b0_offset_hz
-        if s.phantom.kind=="pd_volume":
+        if mixed:density*=weights
+        elif s.phantom.kind=="pd_volume":
             density*=s.phantom.pd_at(xyz*1e-3)
         valid=density>0
         xyz=xyz[valid]; density=density[valid]; t1=t1[valid]; t2=t2[valid]; t2star=t2star[valid]; delta=delta[valid]
@@ -236,7 +251,7 @@ def direct_encode(raw,p,h,s,tissues,fit,scale,progress=lambda x:None):
     raw[:]=0
     axes=sampling_axes(p,h,s)
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
-    chunk=max(1,h.bloch_chunk_spins//iso)
+    chunk=spin_chunk_size(h,s)
     chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes],dtype=np.int64)/chunk)))
     total_tr=p.dummy_scans+len(lines)*p.averages
     nspins=0; rf_steps=0
