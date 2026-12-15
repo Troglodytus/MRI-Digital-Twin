@@ -6,14 +6,19 @@ from scipy.fft import fftn, ifftn, fftshift, ifftshift
 
 PRODUCTS={
     "kspace":"Complex k-space (all echoes and coils)",
-    "coil_images":"Individual complex coil images (all echoes)",
+    "coil_images":"Individual complex coil images (all echoes; reconstruction filter applied)",
     "complex_image":"Coil-combined complex images (all echoes)",
     "magnitude":"Magnitude (all echoes, NPY)",
     "phase_rad":"Wrapped phase, radians (all echoes, NPY)",
     "receive_sensitivity":"Complex receive sensitivity maps",
     "receive_magnitude":"Receive sensitivity magnitude maps",
     "receive_phase":"Receive sensitivity phase maps (rad)",
-    "tissue_labels":"Tissue labels (0 air / 1 water / 2 fat-like)",
+    "tissue_labels":"Tissue labels (0 air / 1 water / 2 fat / 3 GM / 4 WM)",
+    "tissue_fractions":"Subvoxel tissue volume fractions (tissue,x,y,z)",
+    "b0_pre_hz":"B0 before shim (Hz)",
+    "b0_post_hz":"B0 after shim (Hz)",
+    "b1_scale_map":"Relative B1+ map",
+    "acquired_mask":"Cartesian acquired k-space mask",
     "individual_echoes":"Separate magnitude + phase NIfTI for every echo",
     "nifti_magnitude":"Multi-echo magnitude NIfTI (x,y,z,echo)",
     "nifti_phase":"Multi-echo phase NIfTI (x,y,z,echo; rad)",
@@ -30,6 +35,7 @@ def export_selected(folder,result,keys):
     # No silent overwriting: export into a newly created empty subdirectory.
     if any(folder.iterdir()):raise ValueError("Select an empty export directory.")
     affine=result["affine_mm"]
+    meta=json.loads(str(result["metadata"]))
     def nifti(name,data):
         import nibabel as nib
         image=nib.Nifti1Image(data,affine)
@@ -47,7 +53,12 @@ def export_selected(folder,result,keys):
             np.save(folder/(k+".npy"),result[k],allow_pickle=False)
         elif k=="coil_images":
             raw=result["kspace"]
-            write_chunks(k,raw.shape,np.complex64,(((e,c),fftshift(ifftn(ifftshift(raw[e,c])))) for e in range(raw.shape[0]) for c in range(raw.shape[1])))
+            shape=raw.shape[2:]
+            window=1.
+            if meta.get("hardware",{}).get("apodization")=="Hann":
+                w=[np.hanning(n).astype(np.float32) if n>2 else np.ones(n,np.float32) for n in shape]
+                window=w[0][:,None,None]*w[1][None,:,None]*w[2][None,None,:]
+            write_chunks(k,raw.shape,np.complex64,(((e,c),fftshift(ifftn(ifftshift(raw[e,c]*window)))) for e in range(raw.shape[0]) for c in range(raw.shape[1])))
         elif k in ("receive_magnitude","receive_phase"):
             a=result["receive_sensitivity"]; fn=np.abs if k=="receive_magnitude" else np.angle
             write_chunks(k,a.shape,np.float32,((c,fn(a[c])) for c in range(a.shape[0])))

@@ -1,5 +1,6 @@
 """Scanner console: planning, protocol editing and reference GRE preview."""
 import sys
+import json
 import tempfile
 from dataclasses import fields, replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from .importers import load_mesh, load_nifti
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
 from .preview import acquire, validate_preview, resource_estimate
 from .exports import PRODUCTS, export_selected
+from .field_model import shim_fit
 
 
 BG="#111923"
@@ -117,27 +119,24 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.scanner=Scanner(phantom=WaterSphere(inner_radius_m=.035)); self.imported=None; self.import_actor=None
+        self.brain_actors=[]; self._calibration_identity=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.3")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.4")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.3"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.4"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
-        button(g,"Load NIfTI volume…",self._import_nifti)
-        button(g,"Load 3D mesh…",self._import_mesh)
-        button(g,"Water + fat-like sphere",lambda: self._restore_sphere(True))
-        button(g,"Pure water sphere",lambda: self._restore_sphere(False))
+        button(g,"Load phantom / 3D volume…",self._import_phantom)
         self.model_info=QtWidgets.QLabel("Water Ø 160 mm · fat-like core Ø 70 mm"); self.model_info.setWordWrap(True)
         g.addWidget(self.model_info); side.addWidget(group)
         group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load sequence…",self._load_protocol)
         button(g,"Save sequence…",self._save_protocol)
-        button(g,"Default 3-echo GRE",lambda: self._apply_protocol(Protocol()))
         side.addWidget(group)
         group=QtWidgets.QGroupBox("3D display"); g=QtWidgets.QVBoxLayout(group)
         self.bore_check=QtWidgets.QCheckBox("Scanner bore"); self.bore_check.setChecked(True); g.addWidget(self.bore_check)
@@ -184,19 +183,22 @@ class MainWindow(QtWidgets.QMainWindow):
         toolbar.addWidget(QtWidgets.QLabel("Plane"))
         self.result_plane=QtWidgets.QComboBox(); self.result_plane.addItems(["Axial","Sagittal","Coronal"]); toolbar.addWidget(self.result_plane)
         toolbar.addWidget(QtWidgets.QLabel("Slice")); self.result_slice=integer(0,0,0); toolbar.addWidget(self.result_slice)
-        toolbar.addWidget(QtWidgets.QLabel("Rx channel (k-space)")); self.result_coil=integer(1,16,1); toolbar.addWidget(self.result_coil)
+        toolbar.addWidget(QtWidgets.QLabel("Rx channel")); self.result_coil=integer(1,16,1); toolbar.addWidget(self.result_coil)
         toolbar.addStretch()
         windowline=QtWidgets.QHBoxLayout(); rl.addLayout(windowline)
         windowline.addWidget(QtWidgets.QLabel("Magnitude window (% of shared echo peak)"))
         self.mag_window=integer(1,300,100); windowline.addWidget(self.mag_window)
+        windowline.addWidget(QtWidgets.QLabel("Map"))
+        self.result_map=QtWidgets.QComboBox(); self.result_map.addItems(["Rx magnitude","Rx phase","B0 before shim","B0 after shim","B1+ scale","Tissue labels","Mixed tissue fraction","Acquired k-space mask"])
+        windowline.addWidget(self.result_map)
         windowline.addStretch()
         self.voxel_info=QtWidgets.QLabel("Click a reconstructed image to inspect the same voxel across echoes.")
         self.voxel_info.setWordWrap(True); self.voxel_info.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         rl.addWidget(self.voxel_info)
         self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
         self.visual.addTab(results,"Acquired images / k-space")
-        for w in (self.echo,self.result_coil,self.mag_window):
-            (w.currentIndexChanged if w is self.echo else w.valueChanged).connect(self._draw_result)
+        for w in (self.echo,self.result_coil,self.mag_window,self.result_map):
+            (w.currentIndexChanged if isinstance(w,QtWidgets.QComboBox) else w.valueChanged).connect(self._draw_result)
         self.result_slice.valueChanged.connect(self._slice_changed)
         self.result_plane.currentIndexChanged.connect(self._plane_changed)
         self.result_canvas.mpl_connect("button_press_event",self._result_click)
@@ -207,21 +209,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.hwidgets={}; self.pwidgets={}
         hw=self._form_tab("General / System")
         self._add(hw,self.hwidgets,"b0_t","B0 (T)",spin(.05,20,3,.1,3))
-        hw.addRow("Nucleus",QtWidgets.QLabel("¹H (water)"))
+        nucleus=QtWidgets.QComboBox(); nucleus.addItems(["1H","2H"])
+        self._add(hw,self.hwidgets,"nucleus","Nucleus (1H MRI / 2H tracer)",nucleus)
+        self._add(hw,self.hwidgets,"d2_relative_concentration","2H relative aqueous concentration",spin(0,100,1,.05,4))
+        hw.addRow("2H model",QtWidgets.QLabel("Relative aqueous tracer signal; no metabolite spectrum"))
         self.freq=QtWidgets.QLabel(); hw.addRow("Larmor / RF carrier",self.freq)
         self._add(hw,self.hwidgets,"carrier_offset_hz","RF centre offset (Hz)",spin(-100000,100000,0,10,1))
         self._add(hw,self.hwidgets,"uniform_b0_offset_hz","Uniform B0 offset (Hz)",spin(-100000,100000,0,10,1))
         self._add(hw,self.hwidgets,"gradient_max_mt_m","Max gradient per axis (mT/m)",spin(1,300,80,5))
         self._add(hw,self.hwidgets,"slew_max_t_m_s","Max slew per axis (T/m/s)",spin(1,1000,200,10))
         self._add(hw,self.hwidgets,"rf_max_ut","Peak RF B1 limit (µT)",spin(.1,1000,20,1))
-        hw.addRow("Hardware",QtWidgets.QLabel("Ideal nonselective Tx · 16 Rx loops · fixed bore"))
+        hw.addRow("Hardware",QtWidgets.QLabel("Ideal Tx · 16 Rx loops · fixed bore"))
 
         seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
         sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
         sl.addWidget(sw,1)
         self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
         self._add(sf,self.pwidgets,"te_ms","Echo times (ms, comma-separated)",QtWidgets.QLineEdit())
-        self._add(sf,self.pwidgets,"rf_ms","Rectangular RF duration (ms)",spin(.02,20,1,.1,3))
+        self._add(sf,self.pwidgets,"rf_ms","RF duration (ms)",spin(.02,20,1,.1,3))
         polarity=QtWidgets.QComboBox(); polarity.addItems(["Bipolar","Monopolar"])
         self._add(sf,self.pwidgets,"readout","Readout train",polarity)
         self._add(sf,self.pwidgets,"spoiler_cycles","Spoiler (cycles / readout voxel)",spin(0,20,2,.5))
@@ -234,24 +239,57 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(routine,self.pwidgets,"flip_deg","Flip angle (°)",spin(.1,180,15,1))
         self._add(routine,self.pwidgets,"bandwidth_hz_px","Receiver bandwidth (Hz/pixel)",spin(10,10000,500,50))
         self._add(routine,self.pwidgets,"averages","Averages (noise-free preview)",integer(1,64,1))
-        routine.addRow("Acquisition",QtWidgets.QLabel("3D Cartesian · x read · y phase · z partition"))
+        self.acquisition_mode=QtWidgets.QLabel(); routine.addRow("Acquisition",self.acquisition_mode)
         routine.addRow("Acceleration",QtWidgets.QLabel("R = 1 (parallel imaging pending)"))
         self.scan_time=QtWidgets.QLabel(); routine.addRow("Nominal scan time",self.scan_time)
 
         res=self._form_tab("Resolution / Geometry")
-        for name,label,defaults,limits in [("fov_mm","FOV (x/y/z, mm)",(256,256,256),(5,1000)),
-            ("matrix","Matrix (x/y/z)",(64,64,64),(4,512)),
+        for name,label,defaults,limits in [("fov_mm","FOV (x/y/z, mm)",(256,256,256),(.1,1000)),
+            ("matrix","Matrix (x/y/z)",(64,64,64),(1,512)),
             ("center_mm","FOV centre (x/y/z, mm)",(0,0,0),(-1000,1000))]:
             w=QtWidgets.QWidget(); horizontal=QtWidgets.QHBoxLayout(w); horizontal.setContentsMargins(0,0,0,0)
             ws=[]
-            for x in defaults:
-                a=integer(*limits,x) if name=="matrix" else spin(*limits,x,5,1)
+            for i,x in enumerate(defaults):
+                lo,hi=limits
+                if name=="matrix" and i<2:lo=4
+                a=integer(lo,hi,x) if name=="matrix" else spin(lo,hi,x,1 if i==2 else 5,2)
                 horizontal.addWidget(a); a.valueChanged.connect(self._settings_changed); ws.append(a)
             self.pwidgets[name]=ws; res.addRow(label,w)
         self.resolution=QtWidgets.QLabel(); res.addRow("Voxel size (mm)",self.resolution)
         self.resources=QtWidgets.QLabel(); self.resources.setWordWrap(True); res.addRow("Estimated resources",self.resources)
         self.margin=spin(0,100,20,5,1); res.addRow("Localizer margin per side (mm)",self.margin)
-        res.addRow("Orientation",QtWidgets.QLabel("Scanner axes aligned (oblique planning pending)"))
+        res.addRow("Orientation",QtWidgets.QLabel("Scanner axes aligned · Nz=1 selects axial 2D"))
+        self.slice_info=QtWidgets.QLabel(); self.slice_info.setWordWrap(True); res.addRow("Slice / slab",self.slice_info)
+
+        adjustments=self._form_tab("Adjustments / Shim")
+        for key,label in [("b0_x_ppm","B0 linear X"),("b0_y_ppm","B0 linear Y"),("b0_z_ppm","B0 linear Z"),
+                          ("b0_z2_ppm","B0 Z² − (X²+Y²)/2"),("b0_xy_ppm","B0 XY"),("b0_local_ppm","Local Gaussian B0 perturbation")]:
+            self._add(adjustments,self.hwidgets,key,label+" (ppm)",spin(-20,20,0,.1,3))
+        mode=QtWidgets.QComboBox(); mode.addItems(["Off","First order","Second order"])
+        self._add(adjustments,self.hwidgets,"shim_mode","Automatic shim fit",mode)
+        for key,label in [("shim_zero_ppm","Manual shim Z0"),("shim_x_ppm","Manual shim X"),("shim_y_ppm","Manual shim Y"),
+                          ("shim_z_ppm","Manual shim Z"),("shim_z2_ppm","Manual shim Z2"),("shim_xy_ppm","Manual shim XY")]:
+            self._add(adjustments,self.hwidgets,key,label+" (ppm)",spin(-20,20,0,.1,3))
+        self.shim_info=QtWidgets.QLabel(); self.shim_info.setWordWrap(True); adjustments.addRow("Prescan field statistics",self.shim_info)
+        self._add(adjustments,self.hwidgets,"b1_scale","Mean B1+ / nominal",spin(.05,3,1,.05,3))
+        self._add(adjustments,self.hwidgets,"b1_x_pct","B1+ X gradient (% at 80 mm)",spin(-100,100,0,5,1))
+        adjustments.addRow(QtWidgets.QLabel("Ideal harmonic shim channels; no actual coil-current limits. Fields referenced to scanner isocentre."))
+
+        artifacts=self._form_tab("Artifacts / Recon")
+        self._add(artifacts,self.hwidgets,"ghost_deg","Alternating ky phase difference (°)",spin(-180,180,0,5,2))
+        self._add(artifacts,self.hwidgets,"noise_std","Receiver noise std (a.u., image-equivalent)",spin(0,1,0,.001,5))
+        self._add(artifacts,self.hwidgets,"seed","Noise random seed",integer(0,2147483647,42))
+        self._add(artifacts,self.hwidgets,"kspace_fraction_pct","Central k-space support (%)",spin(1,100,100,5,1))
+        filter_box=QtWidgets.QComboBox(); filter_box.addItems(["None","Hann"])
+        self._add(artifacts,self.hwidgets,"apodization","Reconstruction filter",filter_box)
+        artifacts.addRow(QtWidgets.QLabel("Truncation is retrospective zero-fill; nominal scan time unchanged. Ghost phase is a controlled line error."))
+
+        compute=self._form_tab("Simulation / Compute")
+        self._add(compute,self.hwidgets,"supersampling","Subvoxel samples per axis",integer(1,4,2))
+        self._add(compute,self.hwidgets,"field_bins","B0 interpolation bins",integer(2,32,8))
+        gpu=QtWidgets.QComboBox(); gpu.addItems(["CPU","Auto","CUDA"])
+        self._add(compute,self.hwidgets,"fft_backend","FFT backend",gpu)
+        compute.addRow(QtWidgets.QLabel("CUDA uses optional CuPy. Field generation and occupancy remain CPU. Auto falls back to CPU."))
 
         sar=self._form_tab("RF / SAR")
         self._add(sar,self.hwidgets,"absorption_w_per_ut2","Absorbed RF calibration (W/µT²)",spin(0,100000,0,.1,5))
@@ -282,7 +320,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif isinstance(w,QtWidgets.QComboBox): w.currentIndexChanged.connect(self._settings_changed)
         else: w.valueChanged.connect(self._settings_changed)
 
-    def _hardware(self): return Hardware(**{k:w.value() for k,w in self.hwidgets.items()})
+    def _hardware(self): return Hardware(**{k:(w.currentText() if isinstance(w,QtWidgets.QComboBox) else w.value()) for k,w in self.hwidgets.items()})
 
     def _protocol(self):
         d={}
@@ -317,9 +355,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def _settings_changed(self,*args):
         if self._busy:return
         try:
-            p,h=self._protocol(),self._hardware(); t=timing(p,h)
-            self.info.setText(f"{h.b0_t:g} T · ¹H · 16 Rx\n{p.name}\n{len(p.te_ms)} echo(es)")
-            self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {h.carrier_hz/1e6:.6f} MHz")
+            p,h=self._protocol(),self._hardware()
+            ident=(h.b0_t,h.nucleus,self.scanner.phantom.kind,self.scanner.phantom.inner_radius_m,self.imported.name if self.imported else None)
+            if self._calibration_identity is not None and ident!=self._calibration_identity and h.absorption_w_per_ut2:
+                w=self.hwidgets["absorption_w_per_ut2"]
+                blocked=w.blockSignals(True); w.setValue(0); w.blockSignals(blocked)
+                h=self._hardware()
+            self._calibration_identity=ident
+            t=timing(p,h)
+            mode="2D" if p.is_2d else "3D"
+            self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{mode} ME-GRE\n{len(p.te_ms)} echo(es)")
+            self.acquisition_mode.setText("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition")
+            self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · ideal top-hat excitation" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
+            if self.imported is None:
+                try:
+                    _,stats=shim_fit(p,h,self.scanner.phantom)
+                    self.shim_info.setText(f"B0 std: {stats['pre_std_hz']:.3f} → {stats['post_std_hz']:.3f} Hz | RMS: {stats['pre_rms_hz']:.3f} → {stats['post_rms_hz']:.3f} Hz | ROI {stats['roi_samples']} samples")
+                except ValueError as exc:self.shim_info.setText(str(exc))
+            else:self.shim_info.setText("Quantitative phantom required.")
+            self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
             self.scan_time.setText(f"{p.scan_time_s:.1f} s (excludes preparation)")
             self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
             disk,ram=resource_estimate(p,self.scanner)
@@ -340,15 +394,16 @@ class MainWindow(QtWidgets.QMainWindow):
             a.set_ylabel(label,color=FG,fontsize=8,rotation=0,labelpad=13)
             for sp in a.spines.values():sp.set_color("#354553")
             a.axhline(0,color="#536779",lw=.6)
-        axs[0].plot([0,0,t["rf_s"]*1000,t["rf_s"]*1000],[0,t["rf"]["b1_ut"],t["rf"]["b1_ut"],0],color="#c5a6fa")
+        rf_time=(t["rf_start_s"]+np.linspace(0,t["rf_s"],len(t["rf"]["envelope"])))*1000
+        axs[0].plot(rf_time,t["rf"]["envelope"]*t["rf"]["b1_ut"],color="#c5a6fa")
         for a,k in zip(axs[1:4],["Gx","Gy","Gz"]):
             for start,rise,fall,end,peak in t["waves"][k]:
                 a.plot(np.array([start,rise,fall,end])*1000,[0,peak*1000,peak*1000,0],color=ACC)
         for start,end in t["adc"]:
             axs[4].fill_between([start*1000,end*1000],[1,1],color="#72dba9")
         for te in p.te_ms:
-            for a in axs:a.axvline(te+p.rf_ms/2,color="#9baabc",ls=":",lw=.6)
-        axs[-1].set_xlabel("Time from RF start (ms)",color=FG,fontsize=8)
+            for a in axs:a.axvline(te+t["rf_center_s"]*1000,color="#9baabc",ls=":",lw=.6)
+        axs[-1].set_xlabel("Time from TR start (ms)",color=FG,fontsize=8)
         axs[-1].set_xlim(0,max(p.tr_ms,t["min_tr_ms"])*1.03)
         self.seq_canvas.draw_idle()
 
@@ -397,6 +452,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked())
         alpha=self.opacity.value()/100; self.sphere.GetProperty().SetOpacity(alpha)
         self.fat_actor.GetProperty().SetOpacity(min(1.,alpha+.3))
+        for actor,relative in self.brain_actors:actor.GetProperty().SetOpacity(min(1.,alpha*relative))
         if self.import_actor is not None:
             if self.imported.kind=="mesh":self.import_actor.GetProperty().SetOpacity(alpha)
             else:self._volume_opacity(self.import_actor,self.imported.clim,alpha)
@@ -441,7 +497,7 @@ class MainWindow(QtWidgets.QMainWindow):
             fig.clear(); ax=fig.add_subplot(111); style_axis(ax,f"{title} · {w.value():.1f} mm · geometric localizer")
             if self.imported is None:
                 labels=self.scanner.phantom.tissue_labels(xyz*1e-3)
-                values=np.choose(labels,[0.,.65,1.])
+                values=np.choose(labels,[0.,.65,1.,.48,.76])
                 ax.imshow(values,origin="lower",extent=[a[0],a[-1],b[0],b[-1]],cmap="gray",vmin=0,vmax=1)
             elif self.imported.kind=="volume":
                 d=self.imported.dataset
@@ -469,6 +525,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             bounds=self._bounds(foreground=True); p=self._protocol()
             center=bounds.mean(axis=1); fov=np.maximum(5,np.ceil((np.ptp(bounds,axis=1)+2*self.margin.value())/5)*5)
+            if p.is_2d:
+                fov[2]=p.fov_mm[2]; center[2]=p.center_mm[2]
             p.fov_mm=tuple(fov); p.center_mm=tuple(center)
             self._apply_protocol(p)
             self._busy=True
@@ -479,15 +537,29 @@ class MainWindow(QtWidgets.QMainWindow):
             self.side_status.setText("Geometric localizer complete. FOV fitted to model bounds plus margin.")
         except Exception as exc:self._error("Localizer",exc)
 
-    def _import_mesh(self):
-        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load mesh","","Meshes (*.stl *.obj *.ply *.vtp *.vtk)")
-        if path:
-            unit,ok=QtWidgets.QInputDialog.getItem(self,"Mesh units","Source coordinate units:",["mm","cm","m"],0,False)
-            if ok:self._load_model(lambda:load_mesh(path,unit))
+    def _import_phantom(self):
+        presets=Path(__file__).resolve().parents[1]/"phantoms"
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load phantom or 3D volume",str(presets),
+            "All supported (*.json *.nii *.nii.gz *.stl *.obj *.ply *.vtp *.vtk);;Quantitative built-in phantom (*.json);;NIfTI (*.nii *.nii.gz);;Meshes (*.stl *.obj *.ply *.vtp *.vtk)")
+        if not path:return
+        try:
+            if path.lower().endswith(".json"):
+                doc=json.loads(Path(path).read_text(encoding="utf-8-sig"))
+                if doc.get("schema")!=1 or doc.get("phantom") not in ("sphere","brain"):
+                    raise ValueError("Unsupported quantitative phantom descriptor.")
+                radius=float(doc.get("inner_radius_mm",0))
+                if radius not in (0.,35.):raise ValueError("Built-in sphere supports inner radius 0 or 35 mm.")
+                self._load_builtin(doc["phantom"],radius)
+            elif path.lower().endswith((".nii",".nii.gz")):
+                self._load_model(lambda:load_nifti(path))
+            else:
+                unit,ok=QtWidgets.QInputDialog.getItem(self,"Mesh units","Source coordinate units:",["mm","cm","m"],0,False)
+                if ok:self._load_model(lambda:load_mesh(path,unit))
+        except Exception as exc:self._error("Import",exc)
 
-    def _import_nifti(self):
-        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load MRI volume","","NIfTI (*.nii *.nii.gz)")
-        if path:self._load_model(lambda:load_nifti(path))
+    def _clear_brain(self):
+        for actor,_ in self.brain_actors:self.plotter.remove_actor(actor,reset_camera=False,render=False)
+        self.brain_actors=[]
 
     def _load_model(self,loader):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
@@ -498,20 +570,35 @@ class MainWindow(QtWidgets.QMainWindow):
                 actor=self.plotter.add_volume(model.dataset,scalars="intensity",cmap="gray",clim=model.clim,opacity="linear",show_scalar_bar=False,reset_camera=False,shade=False)
                 self._volume_opacity(actor,model.clim,alpha)
             if self.import_actor is not None and self.import_actor is not actor:self.plotter.remove_actor(self.import_actor,reset_camera=False)
+            self._clear_brain()
             self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False); self.fat_actor.SetVisibility(False)
             self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
-            self._refresh_views(); self.plotter.render()
+            self._settings_changed(); self.plotter.render()
             self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
         except Exception as exc:self._error("Import",exc)
         finally:QtWidgets.QApplication.restoreOverrideCursor()
 
-    def _restore_sphere(self,with_fat=False):
+    def _load_builtin(self,kind,radius):
         if self.import_actor is not None:self.plotter.remove_actor(self.import_actor,reset_camera=False)
-        self.imported=self.import_actor=None; self.sphere.SetVisibility(True)
-        self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=.035 if with_fat else 0.))
-        self.fat_actor.SetVisibility(with_fat)
-        self.model_info.setText("Water Ø 160 mm · fat-like core Ø 70 mm" if with_fat else "Pure water sphere · Ø 160 mm")
+        self.imported=self.import_actor=None; self._clear_brain()
+        self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=radius/1000,kind=kind))
+        self.sphere.SetVisibility(kind=="sphere")
+        self.fat_actor.SetVisibility(kind=="sphere" and radius>0)
+        if kind=="brain":
+            grid=pv.ImageData(dimensions=(81,81,81),spacing=(2.,2.,2.),origin=(-80.,-80.,-80.))
+            labels=self.scanner.phantom.tissue_labels(grid.points*1e-3)
+            for label,color,alpha in [(2,"#eab65d",.35),(3,"#a3b6c8",.65),(4,"#e0e2d9",.85),(1,"#4db7e4",1.9)]:
+                grid.point_data["region"]=(labels==label).astype(np.float32)
+                surface=grid.contour([.5],scalars="region")
+                if surface.n_points:
+                    actor=self.plotter.add_mesh(surface,color=color,opacity=min(1.,self.opacity.value()/100*alpha),
+                        smooth_shading=True,reset_camera=False,name=f"brain_{label}")
+                    self.brain_actors.append((actor,alpha))
+            self.model_info.setText("Synthetic brain · fatty shell, gray/white matter and water ventricles")
+        else:
+            self.model_info.setText("Water Ø 160 mm · fat-like core Ø 70 mm" if radius else "Pure water sphere · Ø 160 mm")
         self._settings_changed(); self.plotter.render()
+        self.side_status.setText("Quantitative built-in phantom loaded.")
 
     def _planning_click(self,event,axis):
         if event.inaxes is None or event.xdata is None or event.ydata is None or event.button!=1:return
@@ -540,7 +627,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _scan(self):
         if self.worker is not None or self.export_worker is not None:return
         try:
-            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Select a built-in water or water/fat phantom to scan.")
+            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Select a built-in quantitative phantom (.json) to scan.")
             p,h=self._protocol(),self._hardware(); validate_preview(p,h,self.scanner)
         except Exception as exc:self._error("Cannot scan",exc);return
         self.progress.setValue(0); self.side_status.setText("Simulating ideal GRE preview…")
@@ -558,6 +645,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.result=result
             shape=result["complex_image"].shape[1:]
             self.voxel=tuple(n//2 for n in shape)
+            self.result_plane.setEnabled(shape[2]>1)
+            if shape[2]==1:self.result_plane.setCurrentIndex(0)
             # Fixed window across echoes, computed over material voxels in slabs
             # to avoid allocating another entire 4D array.
             labels=result["tissue_labels"]
@@ -574,7 +663,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mag_window.setValue(100)
         finally:self._result_updating=False
         self.export_button.setEnabled(True); self.progress.setValue(100)
-        self.side_status.setText("Acquisition complete. Common echo magnitude scale; signal in arbitrary units.")
+        meta=json.loads(str(result["metadata"])); stats=meta["shim"]
+        self.side_status.setText(f"Acquisition complete · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
         if old is not None:old.close()
 
@@ -626,10 +716,23 @@ class MainWindow(QtWidgets.QMainWindow):
             raw=r["kspace"][e,c]; sens=r["receive_sensitivity"][c]
             # Keep k-space axes distinct from spatial voxel coordinates.
             axs=self.result_fig.subplots(2,2).ravel()
+            map_name=self.result_map.currentText()
+            if map_name=="Rx magnitude": map_data=np.abs(cut(sens)); map_title=f"Rx {c+1} sensitivity (relative)"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
+            elif map_name=="Rx phase":map_data=np.angle(cut(sens)); map_title=f"Rx {c+1} phase (rad)"; cmap="twilight"; low=-np.pi; high=np.pi
+            elif map_name.startswith("B0"):
+                map_data=cut(r["b0_pre_hz" if map_name=="B0 before shim" else "b0_post_hz"])
+                both=max(float(np.max(np.abs(cut(r["b0_pre_hz"])))),float(np.max(np.abs(cut(r["b0_post_hz"])))),1e-6)
+                map_title=map_name+" (Hz, common scale)"; cmap="coolwarm"; low=-both; high=both
+            elif map_name=="B1+ scale":map_data=cut(r["b1_scale_map"]); map_title="B1+ / nominal"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
+            elif map_name=="Tissue labels":map_data=cut(r["tissue_labels"]); map_title="Tissue labels"; cmap="tab10"; low=0; high=9
+            elif map_name=="Mixed tissue fraction":
+                fr=np.stack([cut(a) for a in r["tissue_fractions"]]); map_data=1-np.maximum(fr.max(axis=0),1-fr.sum(axis=0)); map_title="1 − dominant fraction (incl. air)"; cmap="magma"; low=0; high=1
+            else:
+                map_data=r["acquired_mask"][:,:,r["acquired_mask"].shape[-1]//2].T; map_title="Central kz sampling mask"; cmap="gray"; low=0; high=1
             values=[(cut(r["magnitude"][e]),f"Magnitude · {name} · shared window","gray",0,self.shared_peak*self.mag_window.value()/100,True),
                 (cut(r["phase_rad"][e]),f"Phase · {name} (rad)","twilight",-np.pi,np.pi,True),
                 (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])).T,f"Log k-space · Rx {c+1} · central kz","gray",None,None,False),
-                (np.abs(cut(sens)),f"Receive sensitivity · Rx {c+1} (relative)","viridis",0,1,True)]
+                (map_data,map_title,cmap,low,high,map_name!="Acquired k-space mask")]
             for a,(data,title,cmap,lo,hi,spatial) in zip(axs,values):
                 style_axis(a,title); a.imshow(data,origin="lower",cmap=cmap,vmin=lo,vmax=hi,interpolation="nearest")
                 a.set_xticks([]);a.set_yticks([])
@@ -638,9 +741,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     a.axvline(idx[u],color=ACC,lw=.8); a.axhline(idx[v],color=ACC,lw=.8)
             xyz=r["affine_mm"]@np.array([*idx,1.])
             location=f"Voxel {idx} | scanner (mm): ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f})"
-            tissue={0:"air/background",1:"water",2:"fat-like"}.get(int(r["tissue_labels"][idx]),"unknown")
+            tissue={0:"air/background",1:"water / CSF",2:"fat-like",3:"gray matter-like",4:"white matter-like"}.get(int(r["tissue_labels"][idx]),"unknown")
             val=r["complex_image"][(e,*idx)]; coil=sens[idx]
-            lines=[location+f" | {tissue}",
+            lines=[location+f" | {tissue} | B0 {r['b0_post_hz'][idx]:+.3f} Hz · B1 scale {r['b1_scale_map'][idx]:.3f}",
                    f"Selected echo: |M|={abs(val):.6g} a.u. · phase={np.angle(val):.5f} rad · Rx {c+1}: |C|={abs(coil):.5g}, phase={np.angle(coil):.5f} rad",
                    "Across echoes: "+"  |  ".join(f"{te:g} ms: {r['magnitude'][(j,*idx)]:.6g} / {r['phase_rad'][(j,*idx)]:+.4f} rad" for j,te in enumerate(r["te_ms"]))]
             self.voxel_info.setText("\n".join(lines))
