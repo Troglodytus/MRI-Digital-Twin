@@ -1,6 +1,6 @@
 # MRI Digital Twin
 
-v0.5 — event-driven Bloch GRE acquisition plus configurable MRI scanner research prototype: 2D/3D multi-echo GRE, quantitative synthetic phantoms, controlled field errors, shimming, artifacts, and optional CUDA FFT acceleration.
+v0.6 — native GRE, spin echo and single-shot EPI, field-specific protocol library, Pulseq workbench and complete configuration files.
 
 ## Start
 
@@ -17,7 +17,7 @@ Core dependencies: NumPy >= 2, SciPy, matplotlib, nibabel, pyvista, pyvistaqt, P
 ## Console
 
 - Startup: 160 mm water sphere with a 70 mm fat-like core, 16 Rx channels, 3 T, 1H, three-echo GRE (TE 10/14/18 ms, TR 24 ms, flip 15°, bipolar readout, 64³, 256 mm FOV).
-- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Built-in quantitative presets and explicitly configured H1 relative PD proxies are scannable; other intensity volumes and meshes remain planning-only. Protocol load/save is separate; existing schema 1/2 files still load and new saves use schema 3. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
+- Single Load phantom / 3D volume button opens the repository phantoms folder. Choose a quantitative JSON preset, NIfTI or mesh. Built-in quantitative presets and explicitly configured H1 relative PD proxies are scannable; other intensity volumes and meshes remain planning-only. Protocol load/save is separate; existing schema 1/2 files still load and new saves use schema 4. Scanner/simulation settings are not included in sequence JSON; all are recorded with exported acquisitions.
 - Planning: 3D bore, phantom, Rx loops, FOV wireframe, sagittal/axial/coronal slices, linked crosshairs, geometric localizer. The localizer preserves prescribed thickness and z centre in 2D.
 - Settings: General/System, Sequence Editor, Routine/Contrast, Resolution/Geometry, Adjustments/Shim, Artifacts/Recon, Simulation/Compute, RF/SAR.
 - Acquired images: echo/plane/slice/channel selection, shared magnitude window, linked voxel values, phase, k-space, selectable Rx magnitude/phase, B0 pre/post shim, relative B1+, tissue labels, mixed fraction and sampling mask. A single-slice acquisition displays axial results only.
@@ -84,3 +84,41 @@ If NiBabel raises the specific negative-w² quaternion error, retry with a scope
 ### Tests
 
 Run `python -m pytest -q`. New tests cover RF rotations, relaxation, finite slice profiles, exact signed gradient moments, protocol roundtrip, direct single-spin ADC, support and cancellation, and quaternion retry. Validate CPU/CUDA agreement and convergence at smaller RF timesteps and higher subvoxel density before using results scientifically.
+
+
+## v0.6 — sequence families and full configurations
+
+The console remains a **research simulator**, not a clinical protocol prescription or scanner-ready implementation. The desktop defaults to Bloch with the original 3-echo 3T GRE. The native JSON protocol schema is now 4, with backward compatibility for versions 1–3.
+
+### Sequence library and native event compiler
+
+Sequence Editor > Protocol library > Apply preset. Choose a magnetic field in General / System. The repository contains 30 matching example JSON files under protocols/examples/ (ten contrasts/families at 1.5T, 3T and 7T). All are editable illustrative simulation protocols, not vendor product sequences. Their modest spatial matrices are intentionally practical for direct ADC simulations; they do not represent recommended clinical spatial resolution.
+
+- GRE: original multiecho acquisition, T1 GRE, T2*-weighted GRE, SWI and QSM source acquisitions. SWI/QSM are processing/contrast applications of complex GRE, not a separate RF family. No final SWI or QSM reconstruction and no susceptibility dipole field yet.
+- Spin Echo: finite 90° excitation / adjustable refocusing pulse (default 180°), relative RF phase, slice selection in 2D and actual phase/partition encoding after refocusing. Supports T1, T2 and PD contrasts. One line per TR, not TSE/FSE. Refocusing occurs at TE/2 relative to excitation centre. Select Intrinsic T2 or Isochromats (T2*) for reversible dephasing; Effective T2* is phenomenological irreversible decay.
+- EPI: single-shot 2D gradient echo with actual bipolar x readouts, ky blips and programmable echo spacing. TE is centre of ky=0 line; one reconstructed image per shot, not one image per EPI line. The exported epi_adc_times_s and epi_line_polarity arrays record all line times and signs in canonical kx order. No segmented EPI, SE-EPI, DWI, parallel imaging or partial Fourier native presets yet.
+- Sequence Editor has compiled RF/gradient/ADC timeline and event table. Native timing remains continuous, not a hardware-rasterized or Pulseq-native export. Unsupported families are not silently simulated as GRE. Analytical mode is limited to GRE.
+- SAR estimate for native SE includes both finite RF pulses. SAR still requires calibrated absorption coefficient and is not a clinical safety assessment.
+
+### B0-dependent defaults
+
+The enabled-by-default Adapt contrast defaults on B0 change switch updates the active preset's TR/TE/FA/BW/RF settings, with nearest 1.5/3/7T preset and a best-effort adjustment to configured hardware timing. Geometry and actual hardware limits remain unchanged; invalid timing is still reported. RF carrier, uniform B0 offset, manual shim coefficients and absorption calibration reset. Built-in brain/fat relaxation has illustrative field-dependent scaling; select Fixed 3T to retain reference values. The relative PD proxy gets representative uniform T1/T2/T2* defaults when auto adaptation is enabled, and can be edited in General / System. Disable auto adaptation for controlled experiments changing only B0. At intermediate fields the protocol uses the nearest preset, relaxation interpolates. Larmor and chemical-shift Hz calculations always use the exact B0 and nucleus. Field strength alone does not determine gradient limits or coil calibration.
+
+### Pulseq workbench
+
+Protocol > Pulseq workbench. Uses PyPulseq, already listed in requirements. See https://pulseq.github.io/ and https://github.com/pulseq/pypulseq for the standard and official examples.
+
+- Block creator: add/edit/delete/reorder simultaneous RF, trapezoid Gx/Gy/Gz, ADC and delay events. All enabled gradient axes in one authored block share the programmed ramp/flat/delay. Rectangular or sinc RF, flip, phase, frequency, duration and nominal TBW; ADC dwell, count, phase, frequency and delay. Build generates a standard .seq file using PyPulseq, checks raster/timing and actual configured hardware limits; save source separately. Load FID example gives a minimal editable test sequence.
+- Pulseq source: open and edit arbitrary supported .seq files; validate/inspect decoded block list and RF energy. The block creator is not a visual reverse-editor for imported files; edit their Pulseq source or use PyPulseq externally.
+- Simulate raw ADC executes decoded RF, piecewise-linear gradients, delays and ADC directly with persistent spin states, actual RF phase/frequency and receiver offsets. Full physical object sampled; native FOV/matrix set numerical lattice density, not sequence geometry. Pulseq file defines all events. Uses CPU or CUDA per settings. Native ghost/truncation/filter controls and native dummy/average settings do not modify imported sequence execution. No arbitrary-trajectory reconstruction, image assignment, motion, diffusion, pTx, RF/ADC overlaps or unsupported extension execution. Invalid or unsupported blocks are rejected. Pulseq phase/frequency conventions and waveform interpretations need independent comparison with reference simulations; not certified scanner interoperability.
+- Raw export contains complex raw_adc.npy [coil, chronological ADC sample], adc_times_s.npy, source .seq, metadata, optional advisory Pulseq trajectory. A cancelled/failed run may leave partial files. Native reconstruction/exports are unchanged.
+
+### Full configuration
+
+Complete configuration > Save / Load configuration: versioned JSON snapshot of protocol including FOV, matrix, centre, RF/gradient parameters, all scanner/field/shim/artifact/compute settings, calibration, phantom source and frame/units/PD relaxation, visualization/plane positions/camera, active preset, automatic B0 setting and Pulseq workbench source/blocks. Source NIfTI/mesh files are referenced by relative paths where possible, not embedded; keep the data with the session. Existing acquisitions are not embedded; export results separately. Restore does not apply automatic B0 defaults. Invalid or missing source data are reported. Do not commit identifiable medical data.
+
+### Validation
+
+Added tests for all 30 example timings, SE refocusing, EPI signed gradient moments and raw/image indexing, field adaptation, legacy protocol migration, session roundtrip and optional PyPulseq FID raw-stream acquisition. Run `python -m pytest -q`. Direct ADC remains expensive: O(spins × ADC samples × coils) rather than FFT encoding. No promised runtime improvement in this version. Independent reference comparisons and GPU/CPU convergence are essential.
+
+References: Liu et al., JMRI 2015, doi:10.1002/jmri.24768; ISMRM QSM consensus MRM 2024, doi:10.1002/mrm.30006; Layton et al., MRM 2017, Pulseq; Ravi et al., JOSS 2019, PyPulseq. The example protocols are illustrative design choices, not exact reproductions of vendor presets.
