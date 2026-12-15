@@ -12,10 +12,24 @@ class WaterSphere:
     t2_s: float = 2.0
     susceptibility_si: float = -9.05e-6
     temperature_c: float = 20.0
+    inner_radius_m: float = 0.0  # zero preserves the pure-water phantom
+    fat_proton_density: float = 0.90
+    fat_t1_s: float = 0.350
+    fat_t2_s: float = 0.065
+    fat_t2star_s: float = 0.035
+    fat_shift_ppm: float = -3.4
 
     def contains(self, points_m: np.ndarray) -> np.ndarray:
         """Evaluate the ideal water/air boundary at physical positions."""
         return np.linalg.norm(np.asarray(points_m) - self.center_m, axis=-1) <= self.radius_m
+
+
+    def tissue_labels(self, points_m: np.ndarray) -> np.ndarray:
+        distance = np.linalg.norm(np.asarray(points_m) - self.center_m, axis=-1)
+        labels = (distance <= self.radius_m).astype(np.uint8)
+        if self.inner_radius_m > 0:
+            labels[distance <= self.inner_radius_m] = 2
+        return labels
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 """Scanner console: planning, protocol editing and reference GRE preview."""
 import sys
-from dataclasses import fields
+import tempfile
+from dataclasses import fields, replace
 from pathlib import Path
 import numpy as np
 import pyvista as pv
@@ -11,10 +12,11 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.patches import Rectangle
 from scipy.ndimage import map_coordinates
 
-from .geometry import Scanner
+from .geometry import Scanner, WaterSphere
 from .importers import load_mesh, load_nifti
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
-from .preview import acquire, save_result, validate_preview
+from .preview import acquire, validate_preview, resource_estimate
+from .exports import PRODUCTS, export_selected
 
 
 BG="#111923"
@@ -96,24 +98,41 @@ class ScanThread(QtCore.QThread):
         except Exception as exc: self.failed.emit(str(exc))
 
 
+class ExportThread(QtCore.QThread):
+    completed=QtCore.Signal(str)
+    failed=QtCore.Signal(str)
+    def __init__(self,parent_folder,result,keys,parent=None):
+        super().__init__(parent); self.parent_folder=parent_folder; self.result=result; self.keys=keys
+    def run(self):
+        folder=None
+        try:
+            folder=tempfile.mkdtemp(prefix="MRI_acquisition_",dir=self.parent_folder)
+            export_selected(folder,self.result,self.keys)
+            self.completed.emit(folder)
+        except Exception as exc:
+            self.failed.emit(f"{exc}" + (f"\nPartial export: {folder}" if folder else ""))
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.scanner=Scanner(); self.imported=None; self.import_actor=None
-        self.result=None; self.worker=None; self._busy=True
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.2")
+        self.scanner=Scanner(phantom=WaterSphere(inner_radius_m=.035)); self.imported=None; self.import_actor=None
+        self.result=None; self.worker=None; self.export_worker=None; self._busy=True
+        self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.3")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.2"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.3"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load NIfTI volume…",self._import_nifti)
         button(g,"Load 3D mesh…",self._import_mesh)
-        button(g,"Restore water sphere",self._restore_sphere)
-        self.model_info=QtWidgets.QLabel("Water sphere · Ø 160 mm"); self.model_info.setWordWrap(True)
+        button(g,"Water + fat-like sphere",lambda: self._restore_sphere(True))
+        button(g,"Pure water sphere",lambda: self._restore_sphere(False))
+        self.model_info=QtWidgets.QLabel("Water Ø 160 mm · fat-like core Ø 70 mm"); self.model_info.setWordWrap(True)
         g.addWidget(self.model_info); side.addWidget(group)
         group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load sequence…",self._load_protocol)
@@ -136,7 +155,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_button=button(g,"SCAN  ▶",self._scan)
         self.scan_button.setStyleSheet("background:#186f7e;font-weight:bold;font-size:16px;padding:12px;")
         self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
-        self.export_button=button(g,"Export acquisition (.npz)…",self._export); self.export_button.setEnabled(False)
+        self.export_button=button(g,"Export selected data…",self._export); self.export_button.setEnabled(False)
         side.addWidget(group)
         self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
         side.addStretch()
@@ -155,19 +174,32 @@ class MainWindow(QtWidgets.QMainWindow):
             line=QtWidgets.QHBoxLayout(); line.addWidget(QtWidgets.QLabel("Slice position (mm)"))
             w=spin(-1000,1000,0,2,1); line.addWidget(w); lay.addLayout(line)
             self.planning[axis]=(title,fig,cv,w); w.valueChanged.connect(self._refresh_views)
+            cv.mpl_connect("button_press_event",lambda event,axis=axis:self._planning_click(event,axis))
             grid.addWidget(pane,*pos)
         for i in (0,1): grid.setRowStretch(i,1); grid.setColumnStretch(i,1)
         self.visual.addTab(plan,"Planning / Localizer")
         results=QtWidgets.QWidget(); rl=QtWidgets.QVBoxLayout(results)
         toolbar=QtWidgets.QHBoxLayout(); rl.addLayout(toolbar)
         toolbar.addWidget(QtWidgets.QLabel("Echo")); self.echo=QtWidgets.QComboBox(); toolbar.addWidget(self.echo)
-        toolbar.addWidget(QtWidgets.QLabel("Axial slice")); self.result_slice=integer(0,0,0); toolbar.addWidget(self.result_slice)
+        toolbar.addWidget(QtWidgets.QLabel("Plane"))
+        self.result_plane=QtWidgets.QComboBox(); self.result_plane.addItems(["Axial","Sagittal","Coronal"]); toolbar.addWidget(self.result_plane)
+        toolbar.addWidget(QtWidgets.QLabel("Slice")); self.result_slice=integer(0,0,0); toolbar.addWidget(self.result_slice)
         toolbar.addWidget(QtWidgets.QLabel("Rx channel (k-space)")); self.result_coil=integer(1,16,1); toolbar.addWidget(self.result_coil)
         toolbar.addStretch()
+        windowline=QtWidgets.QHBoxLayout(); rl.addLayout(windowline)
+        windowline.addWidget(QtWidgets.QLabel("Magnitude window (% of shared echo peak)"))
+        self.mag_window=integer(1,300,100); windowline.addWidget(self.mag_window)
+        windowline.addStretch()
+        self.voxel_info=QtWidgets.QLabel("Click a reconstructed image to inspect the same voxel across echoes.")
+        self.voxel_info.setWordWrap(True); self.voxel_info.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.voxel_info)
         self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
         self.visual.addTab(results,"Acquired images / k-space")
-        for w in (self.echo,self.result_slice,self.result_coil):
+        for w in (self.echo,self.result_coil,self.mag_window):
             (w.currentIndexChanged if w is self.echo else w.valueChanged).connect(self._draw_result)
+        self.result_slice.valueChanged.connect(self._slice_changed)
+        self.result_plane.currentIndexChanged.connect(self._plane_changed)
+        self.result_canvas.mpl_connect("button_press_event",self._result_click)
         self._draw_result()
 
         lower=QtWidgets.QWidget(); ll=QtWidgets.QVBoxLayout(lower); ll.setContentsMargins(0,0,0,0)
@@ -208,7 +240,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         res=self._form_tab("Resolution / Geometry")
         for name,label,defaults,limits in [("fov_mm","FOV (x/y/z, mm)",(256,256,256),(5,1000)),
-            ("matrix","Matrix (x/y/z)",(64,64,64),(4,256)),
+            ("matrix","Matrix (x/y/z)",(64,64,64),(4,512)),
             ("center_mm","FOV centre (x/y/z, mm)",(0,0,0),(-1000,1000))]:
             w=QtWidgets.QWidget(); horizontal=QtWidgets.QHBoxLayout(w); horizontal.setContentsMargins(0,0,0,0)
             ws=[]
@@ -217,6 +249,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 horizontal.addWidget(a); a.valueChanged.connect(self._settings_changed); ws.append(a)
             self.pwidgets[name]=ws; res.addRow(label,w)
         self.resolution=QtWidgets.QLabel(); res.addRow("Voxel size (mm)",self.resolution)
+        self.resources=QtWidgets.QLabel(); self.resources.setWordWrap(True); res.addRow("Estimated resources",self.resources)
         self.margin=spin(0,100,20,5,1); res.addRow("Localizer margin per side (mm)",self.margin)
         res.addRow("Orientation",QtWidgets.QLabel("Scanner axes aligned (oblique planning pending)"))
 
@@ -237,7 +270,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._busy=False
         self._apply_protocol(Protocol())
         self._reset_camera()
-        self.statusBar().showMessage("Localizer is geometric; scan is a water-only ideal GRE reference preview.")
+        self.statusBar().showMessage("Localizer is geometric; scan uses built-in tissue models and ideal GRE.")
 
     def _form_tab(self,title):
         w=QtWidgets.QWidget(); f=QtWidgets.QFormLayout(w); f.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -289,6 +322,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {h.carrier_hz/1e6:.6f} MHz")
             self.scan_time.setText(f"{p.scan_time_s:.1f} s (excludes preparation)")
             self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
+            disk,ram=resource_estimate(p,self.scanner)
+            self.resources.setText(f"Temporary disk: {disk/2**30:.2f} GiB · estimated working RAM: {ram/2**30:.2f} GiB (excluding GUI/OS)")
             r=t["rf"]
             sar="Unavailable (no absorption calibration)" if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
@@ -327,6 +362,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 color="#9ab0c2",line_width=3))
         self.sphere=p.add_mesh(pv.Sphere(radius=80,theta_resolution=72,phi_resolution=72),
             color="#4db7e4",opacity=.45,smooth_shading=True)
+        self.fat_actor=p.add_mesh(pv.Sphere(radius=35,theta_resolution=64,phi_resolution=64),color="#f5bf54",opacity=.75,smooth_shading=True)
+        self.fat_actor.SetVisibility(self.scanner.phantom.inner_radius_m>0)
         self.coils=[]
         for loop in s.receive.loops():
             tube=pv.lines_from_points(loop.points_m()*1000).tube(radius=1.2,n_sides=10)
@@ -359,6 +396,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.labels.SetVisibility(self.coil_check.isChecked() and self.label_check.isChecked())
         if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked())
         alpha=self.opacity.value()/100; self.sphere.GetProperty().SetOpacity(alpha)
+        self.fat_actor.GetProperty().SetOpacity(min(1.,alpha+.3))
         if self.import_actor is not None:
             if self.imported.kind=="mesh":self.import_actor.GetProperty().SetOpacity(alpha)
             else:self._volume_opacity(self.import_actor,self.imported.clim,alpha)
@@ -402,7 +440,8 @@ class MainWindow(QtWidgets.QMainWindow):
             xyz[...,axis]=w.value(); xyz[...,u]=aa; xyz[...,v]=bb
             fig.clear(); ax=fig.add_subplot(111); style_axis(ax,f"{title} · {w.value():.1f} mm · geometric localizer")
             if self.imported is None:
-                values=self.scanner.phantom.contains(xyz*1e-3).astype(float)
+                labels=self.scanner.phantom.tissue_labels(xyz*1e-3)
+                values=np.choose(labels,[0.,.65,1.])
                 ax.imshow(values,origin="lower",extent=[a[0],a[-1],b[0],b[-1]],cmap="gray",vmin=0,vmax=1)
             elif self.imported.kind=="volume":
                 d=self.imported.dataset
@@ -459,17 +498,30 @@ class MainWindow(QtWidgets.QMainWindow):
                 actor=self.plotter.add_volume(model.dataset,scalars="intensity",cmap="gray",clim=model.clim,opacity="linear",show_scalar_bar=False,reset_camera=False,shade=False)
                 self._volume_opacity(actor,model.clim,alpha)
             if self.import_actor is not None and self.import_actor is not actor:self.plotter.remove_actor(self.import_actor,reset_camera=False)
-            self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False)
+            self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False); self.fat_actor.SetVisibility(False)
             self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
             self._refresh_views(); self.plotter.render()
             self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
         except Exception as exc:self._error("Import",exc)
         finally:QtWidgets.QApplication.restoreOverrideCursor()
 
-    def _restore_sphere(self):
+    def _restore_sphere(self,with_fat=False):
         if self.import_actor is not None:self.plotter.remove_actor(self.import_actor,reset_camera=False)
         self.imported=self.import_actor=None; self.sphere.SetVisibility(True)
-        self.model_info.setText("Water sphere · Ø 160 mm"); self._refresh_views(); self.plotter.render()
+        self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=.035 if with_fat else 0.))
+        self.fat_actor.SetVisibility(with_fat)
+        self.model_info.setText("Water Ø 160 mm · fat-like core Ø 70 mm" if with_fat else "Pure water sphere · Ø 160 mm")
+        self._settings_changed(); self.plotter.render()
+
+    def _planning_click(self,event,axis):
+        if event.inaxes is None or event.xdata is None or event.ydata is None or event.button!=1:return
+        u,v={0:(1,2),1:(0,2),2:(0,1)}[axis]
+        self._busy=True
+        try:
+            self.planning[u][3].setValue(event.xdata)
+            self.planning[v][3].setValue(event.ydata)
+        finally:self._busy=False
+        self._refresh_views()
 
     def _load_protocol(self):
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load protocol","","MRI Digital Twin protocol (*.json)")
@@ -486,9 +538,9 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception as exc:self._error("Protocol save",exc)
 
     def _scan(self):
-        if self.worker is not None:return
+        if self.worker is not None or self.export_worker is not None:return
         try:
-            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Restore water sphere to scan.")
+            if self.imported is not None:raise ValueError("Imported models are planning-only until quantitative tissue maps are implemented. Select a built-in water or water/fat phantom to scan.")
             p,h=self._protocol(),self._hardware(); validate_preview(p,h,self.scanner)
         except Exception as exc:self._error("Cannot scan",exc);return
         self.progress.setValue(0); self.side_status.setText("Simulating ideal GRE preview…")
@@ -500,51 +552,141 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker.finished.connect(self._scan_finished); self.worker.start()
 
     def _scan_complete(self,result):
-        self.result=result; self.echo.blockSignals(True); self.echo.clear()
-        for te in result["te_ms"]:self.echo.addItem(f"TE {te:g} ms")
-        self.echo.blockSignals(False)
-        self.result_slice.setRange(0,result["complex_image"].shape[-1]-1)
-        self.result_slice.setValue(result["complex_image"].shape[-1]//2)
-        self.result_coil.setRange(1,result["kspace"].shape[1])
+        old=self.result
+        self._result_updating=True
+        try:
+            self.result=result
+            shape=result["complex_image"].shape[1:]
+            self.voxel=tuple(n//2 for n in shape)
+            # Fixed window across echoes, computed over material voxels in slabs
+            # to avoid allocating another entire 4D array.
+            labels=result["tissue_labels"]
+            peak=0.
+            for e in range(len(result["te_ms"])):
+                for z in range(shape[2]):
+                    mask=labels[:,:,z]!=0
+                    if mask.any():peak=max(peak,float(result["magnitude"][e,:,:,z][mask].max()))
+            self.shared_peak=max(peak,1e-12)
+            self.echo.clear()
+            for te in result["te_ms"]:self.echo.addItem(f"TE {te:g} ms")
+            self._sync_slice()
+            self.result_coil.setRange(1,result["kspace"].shape[1])
+            self.mag_window.setValue(100)
+        finally:self._result_updating=False
         self.export_button.setEnabled(True); self.progress.setValue(100)
-        self.side_status.setText("Reference acquisition complete. Data in arbitrary units.")
+        self.side_status.setText("Acquisition complete. Common echo magnitude scale; signal in arbitrary units.")
         self.visual.setCurrentIndex(1); self._draw_result()
+        if old is not None:old.close()
 
     def _scan_finished(self):
         worker=self.worker; self.worker=None; self.settings.setEnabled(True); self.sidebar.setEnabled(True)
         if worker:worker.deleteLater()
 
+    def _plane(self):
+        return [(2,0,1),(0,1,2),(1,0,2)][self.result_plane.currentIndex()]
+
+    def _sync_slice(self):
+        if self.result is None:return
+        axis,_,_=self._plane()
+        blocked=self.result_slice.blockSignals(True)
+        self.result_slice.setRange(0,self.result["complex_image"].shape[axis+1]-1)
+        self.result_slice.setValue(self.voxel[axis])
+        self.result_slice.blockSignals(blocked)
+
+    def _plane_changed(self,*args):
+        if self._result_updating:return
+        self._sync_slice(); self._draw_result()
+
+    def _slice_changed(self,value):
+        if self._result_updating or self.result is None:return
+        axis,_,_=self._plane(); loc=list(self.voxel); loc[axis]=value
+        self.voxel=tuple(loc); self._draw_result()
+
+    def _result_click(self,event):
+        if self.result is None or event.button!=1 or event.inaxes not in self.result_axes or event.xdata is None or event.ydata is None:return
+        axis,u,v=self._plane()
+        shape=self.result["complex_image"].shape[1:]
+        x=int(np.floor(event.xdata+.5)); y=int(np.floor(event.ydata+.5))
+        if not (0<=x<shape[u] and 0<=y<shape[v]):return
+        loc=list(self.voxel); loc[u]=x; loc[v]=y; self.voxel=tuple(loc)
+        self._draw_result()
+
     def _draw_result(self,*args):
-        self.result_fig.clear()
+        if self._result_updating:return
+        self.result_fig.clear(); self.result_axes={}
         if self.result is None:
             ax=self.result_fig.add_subplot(111); ax.set_facecolor(BG); ax.axis("off")
             ax.text(.5,.5,"No acquisition yet\nRun localizer, verify timing, then press SCAN.",color=FG,ha="center",va="center",transform=ax.transAxes)
         else:
-            e=max(0,self.echo.currentIndex()); img=self.result["complex_image"][e]; z=min(self.result_slice.value(),img.shape[-1]-1)
-            c=self.result_coil.value()-1; raw=self.result["kspace"][e,c]; sens=self.result["receive_sensitivity"][c]
-            ax=self.result_fig.subplots(2,2).ravel()
-            values=[(np.abs(img[:,:,z]),"Magnitude · axial","gray",None,None),
-                (np.angle(img[:,:,z]),"Phase · axial (rad)","twilight",-np.pi,np.pi),
-                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])),f"Log k-space · Rx {c+1} · central kz","gray",None,None),
-                (np.abs(sens[:,:,z]),f"Receive sensitivity · Rx {c+1} (relative)","viridis",0,1)]
-            for a,(data,title,cmap,lo,hi) in zip(ax,values):
-                style_axis(a,title); a.imshow(data.T,origin="lower",cmap=cmap,vmin=lo,vmax=hi); a.set_xticks([]);a.set_yticks([])
+            r=self.result; e=max(0,self.echo.currentIndex()); c=self.result_coil.value()-1
+            axis,u,v=self._plane(); idx=self.voxel; name=self.result_plane.currentText()
+            # np.take on the spatial volume gives the remaining axes in ascending order.
+            def cut(a):
+                return np.take(a,idx[axis],axis=axis).T
+            raw=r["kspace"][e,c]; sens=r["receive_sensitivity"][c]
+            # Keep k-space axes distinct from spatial voxel coordinates.
+            axs=self.result_fig.subplots(2,2).ravel()
+            values=[(cut(r["magnitude"][e]),f"Magnitude · {name} · shared window","gray",0,self.shared_peak*self.mag_window.value()/100,True),
+                (cut(r["phase_rad"][e]),f"Phase · {name} (rad)","twilight",-np.pi,np.pi,True),
+                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])).T,f"Log k-space · Rx {c+1} · central kz","gray",None,None,False),
+                (np.abs(cut(sens)),f"Receive sensitivity · Rx {c+1} (relative)","viridis",0,1,True)]
+            for a,(data,title,cmap,lo,hi,spatial) in zip(axs,values):
+                style_axis(a,title); a.imshow(data,origin="lower",cmap=cmap,vmin=lo,vmax=hi,interpolation="nearest")
+                a.set_xticks([]);a.set_yticks([])
+                if spatial:
+                    self.result_axes[a]=True
+                    a.axvline(idx[u],color=ACC,lw=.8); a.axhline(idx[v],color=ACC,lw=.8)
+            xyz=r["affine_mm"]@np.array([*idx,1.])
+            location=f"Voxel {idx} | scanner (mm): ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f})"
+            tissue={0:"air/background",1:"water",2:"fat-like"}.get(int(r["tissue_labels"][idx]),"unknown")
+            val=r["complex_image"][(e,*idx)]; coil=sens[idx]
+            lines=[location+f" | {tissue}",
+                   f"Selected echo: |M|={abs(val):.6g} a.u. · phase={np.angle(val):.5f} rad · Rx {c+1}: |C|={abs(coil):.5g}, phase={np.angle(coil):.5f} rad",
+                   "Across echoes: "+"  |  ".join(f"{te:g} ms: {r['magnitude'][(j,*idx)]:.6g} / {r['phase_rad'][(j,*idx)]:+.4f} rad" for j,te in enumerate(r["te_ms"]))]
+            self.voxel_info.setText("\n".join(lines))
         self.result_canvas.draw_idle()
 
     def _export(self):
-        if self.result is None:return
-        path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Export acquisition","GRE_acquisition.npz","NumPy archive (*.npz)")
-        if path:
-            try:save_result(path,self.result); self.side_status.setText("Acquisition exported.")
-            except Exception as exc:self._error("Export",exc)
+        if self.result is None or self.worker is not None or self.export_worker is not None:return
+        dialog=QtWidgets.QDialog(self); dialog.setWindowTitle("Select acquisition data to save"); dialog.resize(510,600)
+        layout=QtWidgets.QVBoxLayout(dialog); layout.addWidget(QtWidgets.QLabel("Each checked product is exported separately. Metadata is always included."))
+        checks={}
+        container=QtWidgets.QWidget(); l=QtWidgets.QVBoxLayout(container)
+        for key,label in PRODUCTS.items():
+            w=QtWidgets.QCheckBox(label); w.setChecked(key in ("kspace","receive_sensitivity","nifti_magnitude","nifti_phase"))
+            checks[key]=w; l.addWidget(w)
+        l.addStretch(); layout.addWidget(scroll(container))
+        row=QtWidgets.QHBoxLayout(); layout.addLayout(row)
+        button(row,"Select all",lambda: [w.setChecked(True) for w in checks.values()])
+        button(row,"Clear all",lambda: [w.setChecked(False) for w in checks.values()])
+        buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        if dialog.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
+        keys=[key for key,w in checks.items() if w.isChecked()]
+        if not keys:return
+        folder=QtWidgets.QFileDialog.getExistingDirectory(self,"Choose parent folder for acquisition export")
+        if not folder:return
+        self.sidebar.setEnabled(False); self.settings.setEnabled(False)
+        self.side_status.setText("Exporting selected acquisition products…")
+        self.export_worker=ExportThread(folder,self.result,keys,self)
+        self.export_worker.completed.connect(lambda path:self.side_status.setText(f"Exported to:\n{path}"))
+        self.export_worker.failed.connect(lambda msg:self._error("Export failed",msg))
+        self.export_worker.finished.connect(self._export_finished)
+        self.export_worker.start()
+
+    def _export_finished(self):
+        worker=self.export_worker; self.export_worker=None
+        self.sidebar.setEnabled(True); self.settings.setEnabled(True)
+        if worker:worker.deleteLater()
 
     def _error(self,title,exc):
         self.side_status.setText(f"{title}: {exc}")
         QtWidgets.QMessageBox.warning(self,title,str(exc))
 
     def closeEvent(self,event):
-        if self.worker is not None:
-            self.statusBar().showMessage("Wait for the current reference acquisition to finish."); event.ignore(); return
+        if self.worker is not None or self.export_worker is not None:
+            self.statusBar().showMessage("Wait for the current acquisition/export to finish."); event.ignore(); return
+        if self.result is not None:self.result.close(); self.result=None
         self.plotter.close(); super().closeEvent(event)
 
 
