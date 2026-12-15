@@ -48,6 +48,7 @@ class Hardware:
     apodization: str = "None"
     fft_backend: str = "CPU"
     simulation_engine: str = "Analytical"
+    tissue_defaults: str = "Field-dependent"
     bloch_rf_step_us: float = 10.0
     bloch_slice_extent: int = 3  # multiples of slice thickness; 0 = full object
     bloch_isochromats: int = 5
@@ -88,6 +89,11 @@ class Protocol:
     phase_order: str = "Linear"
     rf_shape: str = "Auto"
     rf_tbw: float = 4.0
+    family: str = "GRE"
+    refocus_deg: float = 180.0
+    refocus_ms: float = 4.0
+    refocus_phase_deg: float = 90.0
+    epi_spacing_ms: float = 1.5
 
     @property
     def is_2d(self):
@@ -99,22 +105,28 @@ class Protocol:
 
     @property
     def scan_time_s(self):
-        return self.tr_ms/1000 * self.matrix[1]*self.matrix[2]*self.averages
+        return self.tr_ms/1000 * self.shots_per_average*self.averages
+
+    @property
+    def shots_per_average(self):
+        return 1 if self.family=="EPI" else self.matrix[1]*self.matrix[2]
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 3, "sequence": "spoiled ME-GRE",
+    Path(path).write_text(json.dumps({"schema": 4, "sequence": "MRI acquisition",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE")):
-        raise ValueError("Unsupported MRI Digital Twin GRE protocol schema.")
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition")):
+        raise ValueError("Unsupported MRI Digital Twin protocol schema.")
     data = doc["protocol"]
     names={f.name for f in fields(Protocol)}
     added={"rf_spoiling_deg","dummy_scans","spoiling","phase_order","rf_shape","rf_tbw"}
-    if set(data)!=(names if doc["schema"]==3 else names-added):
+    family_fields={"family","refocus_deg","refocus_ms","refocus_phase_deg","epi_spacing_ms"}
+    expected=names if doc["schema"]==4 else names-family_fields if doc["schema"]==3 else names-family_fields-added
+    if set(data)!=expected:
         raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
         data[key] = tuple(data[key])
@@ -128,7 +140,7 @@ def validate_parameters(p):
         if len(getattr(p,name)) != 3:
             raise ValueError(f"{name} must have three components.")
     values = [p.tr_ms, p.flip_deg, p.rf_ms, p.bandwidth_hz_px, p.spoiler_cycles,
-              *p.te_ms, *p.fov_mm, *p.center_mm, *p.matrix, p.averages,p.rf_spoiling_deg,p.dummy_scans,p.rf_tbw]
+              *p.te_ms, *p.fov_mm, *p.center_mm, *p.matrix, p.averages,p.rf_spoiling_deg,p.dummy_scans,p.rf_tbw,p.refocus_deg,p.refocus_ms,p.refocus_phase_deg,p.epi_spacing_ms]
     if not all(math.isfinite(x) for x in values):
         raise ValueError("All numeric parameters must be finite.")
     if not isinstance(p.name,str) or not p.name.strip():
@@ -146,6 +158,10 @@ def validate_parameters(p):
         raise ValueError("Invalid preparation, spoiling or phase ordering.")
     if p.rf_shape not in ("Auto","Rectangular","Hamming sinc","Hann sinc","Gaussian") or not 1<=p.rf_tbw<=12:
         raise ValueError("Invalid RF shape or nominal time-bandwidth product.")
+    if p.family not in ("GRE","Spin Echo","EPI") or not 0<p.refocus_deg<=180 or p.refocus_ms<=0 or p.epi_spacing_ms<=0:
+        raise ValueError("Invalid acquisition family or refocusing/EPI settings.")
+    if p.family!="GRE" and len(p.te_ms)!=1:raise ValueError("Spin Echo and EPI require one nominal TE.")
+    if p.family=="EPI" and not p.is_2d:raise ValueError("Single-shot EPI currently requires Nz=1.")
     if p.readout not in ("Bipolar","Monopolar"):
         raise ValueError("Unsupported readout polarity.")
 
@@ -189,6 +205,13 @@ def trapezoid(moment, gmax, slew):
 
 
 def timing(p,h,ky_index=None,kz_index=None):
+    if p.family!="GRE":
+        from .sequence_events import compile_sequence
+        return compile_sequence(p,h,ky_index,kz_index)
+    return gre_timing(p,h,ky_index,kz_index)
+
+
+def gre_timing(p,h,ky_index=None,kz_index=None):
     """Worst-case phase-encoding timing, continuous (not hardware rasterized).
 
     Returns piecewise linear waveforms in seconds, T/m. RF is nominally slice-selective for Nz=1, nonselective otherwise.

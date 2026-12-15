@@ -55,7 +55,7 @@ def resource_estimate(p,s,h=None):
     ram=n*160+128*2**20
     if h is not None and h.simulation_engine=="Bloch":
         # Two complex readout kernels for bipolar GRE plus spin and coil arrays.
-        ram+=h.bloch_chunk_spins*(16*p.matrix[0]+32*s.receive.channels+512)
+        ram+=h.bloch_chunk_spins*(16*p.matrix[0]+32*s.receive.channels+512+(8*p.matrix[1] if p.family=="EPI" else 0))
     return disk,ram
 
 
@@ -82,12 +82,14 @@ def coverage_warning(p,s,h=None):
 
 def validate_preview(p,h,s):
     t=timing(p,h)
+    if p.family!="GRE" and h.simulation_engine!="Bloch":raise ValueError("Spin Echo and EPI require the Bloch engine.")
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
         raise ValueError("Inner sphere must be smaller than outer sphere.")
     t["coverage_warning"]=coverage_warning(p,s,h)
     if s.phantom.kind=="pd_volume" and h.nucleus!="1H":
         raise ValueError("PD-weighted proton image proxy is only supported for 1H, not 2H tracer imaging.")
+    if h.tissue_defaults not in ("Field-dependent","Fixed 3T"):raise ValueError("Invalid tissue defaults mode.")
     if h.simulation_engine not in ("Analytical","Bloch") or h.bloch_decay not in ("Effective T2*","Intrinsic T2","Isochromats (T2*)") or h.bloch_support not in ("Prescribed FOV","Full phantom"):
         raise ValueError("Invalid simulation engine, decay model or support.")
     if not .1<=h.bloch_rf_step_us<=100 or not 0<=h.bloch_slice_extent<=15 or not 1<=h.bloch_isochromats<=64 or not 256<=h.bloch_chunk_spins<=65536:
@@ -149,6 +151,19 @@ def tissue_parameters(s,h):
     if q.kind=="brain":
         tissues.extend([dict(label=3,name="gray matter-like",pd=.82,t1_s=1.35,t2_s=.09,t2star_s=.055,offset_hz=df),
                         dict(label=4,name="white matter-like",pd=.70,t1_s=.85,t2_s=.075,t2star_s=.040,offset_hz=df)])
+    if h.tissue_defaults=="Field-dependent" and h.nucleus=="1H":
+        # Representative material values, not quantitative measurements.
+        for tissue in tissues:
+            label=tissue["label"]
+            if label==2:
+                tissue["t1_s"]*=float(np.interp(h.b0_t,[1.5,3.,7.],[.85,1.,1.4]))
+                tissue["t2star_s"]*=float(np.interp(h.b0_t,[1.5,3.,7.],[1.4,1.,.55]))
+                tissue["t2star_s"]=min(tissue["t2_s"],tissue["t2star_s"])
+            elif label in (3,4):
+                tissue["t1_s"]*=float(np.interp(h.b0_t,[1.5,3.,7.],[.77,1.,1.42]))
+                tissue["t2_s"]*=float(np.interp(h.b0_t,[1.5,3.,7.],[1.12,1.,.82]))
+                tissue["t2star_s"]*=float(np.interp(h.b0_t,[1.5,3.,7.],[1.45,1.,.52]))
+                tissue["t2star_s"]=min(tissue["t2_s"],tissue["t2star_s"])
     if h.nucleus=="2H":
         # Relative aqueous deuterium signal only; not a metabolite spectrum.
         for tissue in tissues:
@@ -286,6 +301,16 @@ def acquire(p,h,s=None,progress=lambda x:None):
             polarity=-1 if p.readout=="Bipolar" and e%2 else 1
             adc_times[e]=te*1e-3+polarity*(np.arange(shape[0])-shape[0]//2)*t["dwell_s"]
             polarity_list.append(polarity)
+        if p.family=="EPI":
+            # Primary echo axis is one image. Preserve the actual time and polarity of every ky line separately.
+            line_times=np.empty((shape[1],shape[0]),np.float64)
+            line_polarities=np.empty(shape[1],np.int8)
+            for (start,_),(y,z,sign) in zip(t["adc"],t["adc_labels"]):
+                index=np.arange(shape[0]) if sign>0 else np.arange(shape[0])[::-1]
+                line_times[y]=start+(index+.5)*t["dwell_s"]-t["rf_center_s"]
+                line_polarities[y]=sign
+            adc_times[0]=line_times[shape[1]//2]; polarity_list=[int(line_polarities[shape[1]//2])]
+            out["epi_adc_times_s"]=line_times; out["epi_line_polarity"]=line_polarities
         # Rectangular central support models retrospective finite k-space
         # truncation; apodization is reconstruction-only, not written to raw.
         masks=[]; windows=[]
@@ -370,7 +395,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
             "engine":h.simulation_engine,"bloch":bloch_meta,
             "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if bloch_meta is None and len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
-            "model":("event-driven Bloch GRE; finite RF; explicit spin positions; persistent magnetization; direct ADC; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
+            "model":(f"event-driven Bloch {p.family}; finite RF; explicit spin positions; persistent magnetization; direct ADC; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
             "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT; fractions tissue,x,y,z",
             "receive_map":"shared maximum within object; excluded within 1.2 mm of ideal filament; no loading",
             "phase":"Mplus=Mx+iMy; negative phase for positive frequency offset and positive gradients; v0.5 changed analytical offset convention",

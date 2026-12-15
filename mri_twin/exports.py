@@ -81,6 +81,8 @@ def export_selected(folder,result,keys):
             if k=="echo_coherent_mean":
                 np.save(folder/"echo_coherent_mean_magnitude.npy",np.abs(acc),allow_pickle=False)
                 np.save(folder/"echo_coherent_mean_phase_rad.npy",np.angle(acc),allow_pickle=False)
+    for k in ("epi_adc_times_s","epi_line_polarity"):
+        if k in result:np.save(folder/(k+".npy"),result[k],allow_pickle=False)
     for k in ("affine_mm","te_ms","adc_time_from_rf_center_s","readout_polarity","receive_scale_t_per_a"):
         np.save(folder/(k+".npy"),result[k],allow_pickle=False)
     meta=json.loads(str(result["metadata"]))

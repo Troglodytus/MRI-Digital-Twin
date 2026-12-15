@@ -1,0 +1,43 @@
+{
+  "schema": 4,
+  "sequence": "MRI acquisition",
+  "protocol": {
+    "name": "PD Spin Echo 3T",
+    "tr_ms": 3500,
+    "te_ms": [
+      15
+    ],
+    "flip_deg": 90,
+    "rf_ms": 2.5,
+    "bandwidth_hz_px": 600,
+    "fov_mm": [
+      220,
+      220,
+      4
+    ],
+    "matrix": [
+      64,
+      64,
+      1
+    ],
+    "center_mm": [
+      0,
+      0,
+      0
+    ],
+    "averages": 1,
+    "readout": "Monopolar",
+    "spoiler_cycles": 2,
+    "rf_spoiling_deg": 117,
+    "dummy_scans": 2,
+    "spoiling": "Gradient only",
+    "phase_order": "Linear",
+    "rf_shape": "Auto",
+    "rf_tbw": 4,
+    "family": "Spin Echo",
+    "refocus_deg": 180,
+    "refocus_ms": 5,
+    "refocus_phase_deg": 90,
+    "epi_spacing_ms": 1.5
+  }
+}

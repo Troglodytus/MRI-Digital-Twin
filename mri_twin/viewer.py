@@ -2,6 +2,7 @@
 import sys
 import json
 import tempfile
+from dataclasses import asdict
 from dataclasses import fields, replace
 from pathlib import Path
 import numpy as np
@@ -19,6 +20,9 @@ from .pd_volume import PDVolume
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
 from .preview import acquire, validate_preview, resource_estimate, coverage_warning
 from .bloch import estimate_work, ScanCancelled
+from .presets import PRESET_NAMES, adapt_protocol, relaxation_defaults
+from .session import write_session, read_session
+from .pulseq_adapter import read_pulseq, compile_blocks, simulate_pulseq
 from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
 
@@ -130,15 +134,16 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.scanner=Scanner(phantom=WaterSphere(inner_radius_m=.035)); self.imported=None; self.import_actor=None
         self.brain_actors=[]; self._calibration_identity=None
+        self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.5")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.6")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.5"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.6"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -147,6 +152,11 @@ class MainWindow(QtWidgets.QMainWindow):
         group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load sequence…",self._load_protocol)
         button(g,"Save sequence…",self._save_protocol)
+        button(g,"Pulseq workbench…",self._pulseq_workbench)
+        side.addWidget(group)
+        group=QtWidgets.QGroupBox("Complete configuration"); g=QtWidgets.QVBoxLayout(group)
+        button(g,"Load configuration…",self._load_session)
+        button(g,"Save configuration…",self._save_session)
         side.addWidget(group)
         group=QtWidgets.QGroupBox("3D display"); g=QtWidgets.QVBoxLayout(group)
         self.bore_check=QtWidgets.QCheckBox("Scanner bore"); self.bore_check.setChecked(True); g.addWidget(self.bore_check)
@@ -219,6 +229,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.hwidgets={}; self.pwidgets={}
         hw=self._form_tab("General / System")
         self._add(hw,self.hwidgets,"b0_t","B0 (T)",spin(.05,20,3,.1,3))
+        self.auto_field=QtWidgets.QCheckBox("Adapt contrast defaults on B0 change"); self.auto_field.setChecked(True); hw.addRow(self.auto_field)
+        self.field_note=QtWidgets.QLabel("Reference protocol settings; hardware limits retained."); self.field_note.setWordWrap(True); hw.addRow(self.field_note)
+        button_row=QtWidgets.QHBoxLayout(); button(button_row,"1.5 T",lambda:self.hwidgets["b0_t"].setValue(1.5)); button(button_row,"3 T",lambda:self.hwidgets["b0_t"].setValue(3)); button(button_row,"7 T",lambda:self.hwidgets["b0_t"].setValue(7)); hw.addRow(button_row)
         nucleus=QtWidgets.QComboBox(); nucleus.addItems(["1H","2H"])
         self._add(hw,self.hwidgets,"nucleus","Nucleus (1H MRI / 2H tracer)",nucleus)
         self._add(hw,self.hwidgets,"d2_relative_concentration","2H relative aqueous concentration",spin(0,100,1,.05,4))
@@ -230,11 +243,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(hw,self.hwidgets,"slew_max_t_m_s","Max slew per axis (T/m/s)",spin(1,1000,200,10))
         self._add(hw,self.hwidgets,"rf_max_ut","Peak RF B1 limit (µT)",spin(.1,1000,20,1))
         hw.addRow("Hardware",QtWidgets.QLabel("Ideal Tx · 16 Rx loops · fixed bore"))
+        material=QtWidgets.QComboBox();material.addItems(["Field-dependent","Fixed 3T"])
+        self._add(hw,self.hwidgets,"tissue_defaults","Built-in tissue relaxation presets",material)
+        material_btn=QtWidgets.QPushButton("Edit imported PD relaxation…"); material_btn.clicked.connect(self._edit_pd_relaxation); hw.addRow(material_btn)
 
         seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
         sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
         sl.addWidget(scroll(sw),1)
+        self.preset_select=QtWidgets.QComboBox(); self.preset_select.addItems(list(PRESET_NAMES)); sf.addRow("Protocol library",self.preset_select)
+        preset_row=QtWidgets.QHBoxLayout(); button(preset_row,"Apply preset",self._apply_selected_preset); sf.addRow(preset_row)
         self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
+        family=QtWidgets.QComboBox(); family.addItems(["GRE","Spin Echo","EPI"])
+        self._add(sf,self.pwidgets,"family","Acquisition family",family)
         self._add(sf,self.pwidgets,"te_ms","Echo times (ms, comma-separated)",QtWidgets.QLineEdit())
         self._add(sf,self.pwidgets,"rf_ms","RF duration (ms)",spin(.02,20,1,.1,3))
         polarity=QtWidgets.QComboBox(); polarity.addItems(["Bipolar","Monopolar"])
@@ -249,7 +269,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(sf,self.pwidgets,"dummy_scans","Dummy excitations (Bloch)",integer(0,2000,32))
         order=QtWidgets.QComboBox(); order.addItems(["Linear","Centric"])
         self._add(sf,self.pwidgets,"phase_order","Phase encoding order (Bloch)",order)
-        self.seq_fig,self.seq_canvas=canvas(); sl.addWidget(self.seq_canvas,2)
+        self._add(sf,self.pwidgets,"refocus_deg","Refocusing flip (°; SE)",spin(.1,180,180,5,2))
+        self._add(sf,self.pwidgets,"refocus_ms","Refocusing duration (ms; SE)",spin(.02,20,4,.1,3))
+        self._add(sf,self.pwidgets,"refocus_phase_deg","Refocusing relative phase (°; SE)",spin(-360,360,90,5,2))
+        self._add(sf,self.pwidgets,"epi_spacing_ms","EPI echo spacing (ms)",spin(.05,100,1.5,.1,3))
+        seq_right=QtWidgets.QWidget(); seq_layout=QtWidgets.QVBoxLayout(seq_right); seq_layout.setContentsMargins(0,0,0,0)
+        self.seq_fig,self.seq_canvas=canvas(); seq_layout.addWidget(self.seq_canvas,3)
+        self.event_table=QtWidgets.QTableWidget(0,5); self.event_table.setHorizontalHeaderLabels(["Event","Start (ms)","End (ms)","Amplitude / samples","Detail"]); self.event_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.event_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch); seq_layout.addWidget(self.event_table,1)
+        sl.addWidget(seq_right,2)
         self.settings.addTab(seq,"Sequence Editor")
 
         routine=self._form_tab("Routine / Contrast")
@@ -259,6 +287,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(routine,self.pwidgets,"averages","Averages",integer(1,64,1))
         self.acquisition_mode=QtWidgets.QLabel(); routine.addRow("Acquisition",self.acquisition_mode)
         routine.addRow("Acceleration",QtWidgets.QLabel("R = 1 (parallel imaging pending)"))
+        self.contrast_note=QtWidgets.QLabel(); self.contrast_note.setWordWrap(True); routine.addRow("Sequence description",self.contrast_note)
         self.scan_time=QtWidgets.QLabel(); routine.addRow("Nominal scan time",self.scan_time)
 
         res=self._form_tab("Resolution / Geometry")
@@ -339,7 +368,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reset_camera()
         self.cancel_scan_button=QtWidgets.QPushButton("Cancel scan"); self.cancel_scan_button.clicked.connect(self._cancel_scan)
         self.statusBar().addPermanentWidget(self.cancel_scan_button); self.cancel_scan_button.hide()
-        self.statusBar().showMessage("Bloch acquisition selected. Start with a low-resolution 2D scan or select Analytical for quick previews.")
+        self.statusBar().showMessage("Bloch acquisition selected. Choose a protocol preset or open Pulseq workbench.")
 
     def _form_tab(self,title):
         w=QtWidgets.QWidget(); f=QtWidgets.QFormLayout(w); f.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -383,10 +412,51 @@ class MainWindow(QtWidgets.QMainWindow):
         finally: self._busy=False
         self._settings_changed()
 
+    def _apply_selected_preset(self):
+        try:
+            name=self.preset_select.currentText(); h=self._hardware()
+            q=adapt_protocol(self._protocol(),h,name,keep_geometry=False)
+            self.current_preset=name
+            if q.family!="GRE":
+                self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+                if q.family=="Spin Echo":self.hwidgets["bloch_decay"].setCurrentText("Isochromats (T2*)")
+            self._apply_protocol(q)
+            self.side_status.setText(f"Loaded {name} example at {h.b0_t:g} T. Geometry and timing editable.")
+        except Exception as exc:self._error("Preset",exc)
+
+    def _field_adapt(self,p,h):
+        # Only react to a B0 edit, never to session load or ordinary parameter edits.
+        self._last_field=h.b0_t
+        if not self.auto_field.isChecked():return p,h
+        name=self.current_preset
+        if p.family=="Spin Echo" and "Spin Echo" not in name:name="Spin Echo"
+        elif p.family=="EPI":name="EPI"
+        elif p.family=="GRE" and ("Spin Echo" in name or name=="EPI"):name="ME-GRE"
+        self.current_preset=name
+        q=adapt_protocol(p,h,name,keep_geometry=True)
+        self._busy=True
+        try:
+            # RF frequency and calibration depend on field. Keep user-defined
+            # gradient hardware, geometry, phantom and numerical settings.
+            for k in ("carrier_offset_hz","uniform_b0_offset_hz","absorption_w_per_ut2",
+                      "shim_zero_ppm","shim_x_ppm","shim_y_ppm","shim_z_ppm","shim_z2_ppm","shim_xy_ppm"):
+                self.hwidgets[k].setValue(0)
+            if self.scanner.phantom.kind=="pd_volume":
+                t1,t2,t2s=relaxation_defaults(h.b0_t)
+                self.scanner=replace(self.scanner,phantom=replace(self.scanner.phantom,t1_s=t1,t2_s=t2,t2star_s=t2s))
+                self.model_info.setText(f"{self.imported.name}\nRelative PD proxy · T1 {t1*1000:g}, T2 {t2*1000:g}, T2* {t2s*1000:g} ms")
+            self.preset_select.setCurrentText(name)
+            self.field_note.setText(f"Applied {name} field defaults; geometry and hardware limits retained. RF offsets/manual shim/SAR calibration reset.")
+        finally:self._busy=False
+        self._apply_protocol(q)
+        return self._protocol(),self._hardware()
+
     def _settings_changed(self,*args):
         if self._busy:return
         try:
             p,h=self._protocol(),self._hardware()
+            if h.b0_t!=self._last_field:
+                p,h=self._field_adapt(p,h)
             ident=(h.b0_t,h.nucleus,self.scanner.phantom.kind,self.scanner.phantom.inner_radius_m,self.imported.name if self.imported else None)
             if self._calibration_identity is not None and ident!=self._calibration_identity and h.absorption_w_per_ut2:
                 w=self.hwidgets["absorption_w_per_ut2"]
@@ -395,8 +465,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._calibration_identity=ident
             t=timing(p,h)
             mode="2D" if p.is_2d else "3D"
-            self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{mode} ME-GRE · {h.simulation_engine}\n{len(p.te_ms)} echo(es)")
-            self.acquisition_mode.setText("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition")
+            self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{p.name} · {mode} {p.family}\n{h.simulation_engine} · {len(p.te_ms)} image echo(es)")
+            self.contrast_note.setText("Single-shot GRE-EPI; TE at central ky; line times vary; phase-order setting ignored." if p.family=="EPI" else "Finite excitation/refocusing; use intrinsic T2 or sampled isochromats." if p.family=="Spin Echo" else "Gradient echo; SWI/QSM presets acquire complex source images, not final SWI/QSM maps.")
+            self.acquisition_mode.setText("2D single-shot EPI · bipolar readouts" if p.family=="EPI" else ("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition"))
             profile="finite RF Bloch profile" if h.simulation_engine=="Bloch" else "ideal top-hat excitation"
             self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · {profile}" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
             if self.imported is None or self.scanner.phantom.kind=="pd_volume":
@@ -421,6 +492,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
             warning=coverage_warning(p,self.scanner,h) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            if p.family=="Spin Echo" and h.bloch_decay=="Effective T2*":
+                warning+=("\n" if warning else "")+"SE: effective T2* is irreversible; use Intrinsic T2 or Isochromats to model refocusing."
+            if h.simulation_engine=="Analytical" and p.family!="GRE":
+                warning+=("\n" if warning else "")+"Spin Echo/EPI require Bloch mode."
             if h.simulation_engine=="Analytical" and p.rf_shape not in ("Auto","Rectangular"):
                 warning+=("\n" if warning else "")+"Analytical engine does not model the selected finite RF shape."
             if warning:message+="\n"+warning
@@ -436,13 +511,22 @@ class MainWindow(QtWidgets.QMainWindow):
             a.set_ylabel(label,color=FG,fontsize=8,rotation=0,labelpad=13)
             for sp in a.spines.values():sp.set_color("#354553")
             a.axhline(0,color="#536779",lw=.6)
-        rf_time=(t["rf_start_s"]+np.linspace(0,t["rf_s"],len(t["rf"]["envelope"])))*1000
-        axs[0].plot(rf_time,t["rf"]["envelope"]*t["rf"]["b1_ut"],color="#c5a6fa")
+        pulses=t.get("rf_events",[dict(start=t["rf_start_s"],duration=t["rf_s"],rf=t["rf"],role="Excitation",phase=0.)])
+        rows=[]
+        for q in pulses:
+            rf_time=(q["start"]+np.linspace(0,q["duration"],len(q["rf"]["envelope"])))*1000
+            axs[0].plot(rf_time,q["rf"]["envelope"]*q["rf"]["b1_ut"],color="#c5a6fa")
+            rows.append((q["role"],q["start"]*1000,(q["start"]+q["duration"])*1000,f"{q['rf']['b1_ut']:.3g} µT",f"phase {np.rad2deg(q['phase']):g}°"))
         for a,k in zip(axs[1:4],["Gx","Gy","Gz"]):
             for start,rise,fall,end,peak in t["waves"][k]:
                 a.plot(np.array([start,rise,fall,end])*1000,[0,peak*1000,peak*1000,0],color=ACC)
-        for start,end in t["adc"]:
+                rows.append((k,start*1000,end*1000,f"{peak*1000:.3g} mT/m","trapezoid"))
+        for j,(start,end) in enumerate(t["adc"]):
             axs[4].fill_between([start*1000,end*1000],[1,1],color="#72dba9")
+            rows.append(("ADC",start*1000,end*1000,str(p.matrix[0]),f"line {j+1}"))
+        rows.sort(key=lambda x:x[1]); self.event_table.setRowCount(len(rows))
+        for i,row in enumerate(rows):
+            for j,value in enumerate(row):self.event_table.setItem(i,j,QtWidgets.QTableWidgetItem(f"{value:.4f}" if isinstance(value,(float,np.floating)) else str(value)))
         for te in p.te_ms:
             for a in axs:a.axvline(te+t["rf_center_s"]*1000,color="#9baabc",ls=":",lw=.6)
         axs[-1].set_xlabel("Time from TR start (ms)",color=FG,fontsize=8)
@@ -598,15 +682,32 @@ class MainWindow(QtWidgets.QMainWindow):
                     value,ok=QtWidgets.QInputDialog.getInt(self,"Select NIfTI frame",f"Choose a 3D frame (1–{frames}):",1,1,frames)
                     if not ok:return
                     frame=value-1
-                self._load_model(lambda:load_nifti(path,frame))
+                self._load_model(lambda:load_nifti(path,frame),source={"kind":"volume","path":path,"frame":frame})
             else:
                 unit,ok=QtWidgets.QInputDialog.getItem(self,"Mesh units","Source coordinate units:",["mm","cm","m"],0,False)
-                if ok:self._load_model(lambda:load_mesh(path,unit))
+                if ok:self._load_model(lambda:load_mesh(path,unit),source={"kind":"mesh","path":path,"unit":unit})
         except Exception as exc:self._error("Import",exc)
 
     def _clear_brain(self):
         for actor,_ in self.brain_actors:self.plotter.remove_actor(actor,reset_camera=False,render=False)
         self.brain_actors=[]
+
+    def _edit_pd_relaxation(self):
+        if self.scanner.phantom.kind!="pd_volume":
+            self._error("Relaxation","Load an imported NIfTI as a PD proxy first.");return
+        q=self.scanner.phantom
+        d=QtWidgets.QDialog(self);d.setWindowTitle("Uniform PD proxy relaxation")
+        f=QtWidgets.QFormLayout(d); ws=[]
+        for label,val in zip(("T1 (ms)","T2 (ms)","T2* (ms)"),(q.t1_s,q.t2_s,q.t2star_s)):
+            w=spin(.1,10000,val*1000,5,2);f.addRow(label,w);ws.append(w)
+        buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);f.addRow(buttons)
+        if d.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
+        t1,t2,t2s=[w.value()/1000 for w in ws]
+        if not 0<t2s<=t2 or t1<=0:self._error("Relaxation","Require T1 > 0 and 0 < T2* <= T2.");return
+        self.scanner=replace(self.scanner,phantom=replace(q,t1_s=t1,t2_s=t2,t2star_s=t2s))
+        self.model_info.setText(f"{self.imported.name}\nRelative PD proxy · T1 {t1*1000:g}, T2 {t2*1000:g}, T2* {t2s*1000:g} ms")
+        self._settings_changed()
 
     def _choose_pd_proxy(self,model):
         if model.kind!="volume":return None
@@ -623,17 +724,20 @@ class MainWindow(QtWidgets.QMainWindow):
         info=QtWidgets.QLabel("Illustrative uniform values, not inferred from the source image.")
         info.setWordWrap(True); form.addRow(info)
         values=[]
-        for label,default in [("T1 (ms)",1200.),("T2 (ms)",80.),("T2* (ms)",50.)]:
+        for label,default in zip(("T1 (ms)","T2 (ms)","T2* (ms)"),[x*1000 for x in relaxation_defaults(self._hardware().b0_t)]):
             w=spin(.1,10000,default,5,2); form.addRow(label,w); values.append(w)
         buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(d.accept); buttons.rejected.connect(d.reject); form.addRow(buttons)
         if d.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return None
         return PDVolume.from_model(model,*[w.value()/1000 for w in values])
 
-    def _load_model(self,loader):
+    def _load_model(self,loader,source=None,restore=False):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             model=loader(); alpha=self.opacity.value()/100
+            if restore:
+                vals=source.get("relaxation_s")
+                restored_proxy=PDVolume.from_model(model,*vals) if vals is not None else None
             if model.kind=="mesh":actor=self.plotter.add_mesh(model.dataset,color="#55c8ef",opacity=alpha,smooth_shading=True,reset_camera=False)
             else:
                 # A GPU/VTK volume-rendering error must not prevent use of
@@ -649,27 +753,35 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.import_actor is not None and self.import_actor is not actor:self.plotter.remove_actor(self.import_actor,reset_camera=False)
             self._clear_brain()
             self.imported,self.import_actor=model,actor; self.sphere.SetVisibility(False); self.fat_actor.SetVisibility(False)
+            self.phantom_source=dict(source or {"kind":model.kind})
             self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=.035))
             self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
             self._settings_changed(); self.plotter.render()
             self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
             QtWidgets.QApplication.restoreOverrideCursor()
             try:
-                proxy=self._choose_pd_proxy(model)
+                proxy=restored_proxy if restore else self._choose_pd_proxy(model)
                 if proxy is not None:
                     self.scanner=replace(self.scanner,phantom=proxy)
                     self.model_info.setText(f"{model.name}\n{model.description}\nRelative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms")
                     self._settings_changed()
                     self.side_status.setText("PD proxy ready for H1 scan. Run localizer if needed.")
-            except Exception as exc:self._error("PD proxy unavailable; planning image retained",exc)
+            except Exception as exc:
+                if restore:raise
+                self._error("PD proxy unavailable; planning image retained",exc)
             finally:QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        except Exception as exc:self._error("Import",exc)
+            return True
+        except Exception as exc:
+            if restore:raise
+            self._error("Import",exc)
+            return False
         finally:QtWidgets.QApplication.restoreOverrideCursor()
 
     def _load_builtin(self,kind,radius):
         if self.import_actor is not None:self.plotter.remove_actor(self.import_actor,reset_camera=False)
         self.imported=self.import_actor=None; self._clear_brain()
         self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=radius/1000,kind=kind))
+        self.phantom_source={"kind":kind,"radius_mm":radius}
         self.sphere.SetVisibility(kind=="sphere")
         self.fat_actor.SetVisibility(kind=="sphere" and radius>0)
         if kind=="brain":
@@ -701,7 +813,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _load_protocol(self):
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load protocol","","MRI Digital Twin protocol (*.json)")
         if path:
-            try:self._apply_protocol(load_protocol(path)); self.side_status.setText("Protocol loaded.")
+            try:
+                p=load_protocol(path)
+                self.current_preset=next((x for x in sorted(PRESET_NAMES,key=len,reverse=True) if p.name.startswith(x)),p.family if p.family!="GRE" else "ME-GRE")
+                self.preset_select.setCurrentText(self.current_preset)
+                if p.family!="GRE":self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+                self._apply_protocol(p); self.side_status.setText("Protocol loaded.")
             except Exception as exc:self._error("Protocol load",exc)
 
     def _save_protocol(self):
@@ -711,6 +828,73 @@ class MainWindow(QtWidgets.QMainWindow):
                 p=self._protocol(); timing(p,self._hardware())
                 save_protocol(Path(path).with_suffix(".json"),p); self.side_status.setText("Protocol saved.")
             except Exception as exc:self._error("Protocol save",exc)
+
+    def _save_session(self):
+        path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Save complete configuration","MRI_session.json","MRI session (*.json)")
+        if not path:return
+        try:
+            spec=dict(self.phantom_source)
+            if self.scanner.phantom.kind=="pd_volume":
+                q=self.scanner.phantom; spec["relaxation_s"]=[q.t1_s,q.t2_s,q.t2star_s]
+            elif self.imported is not None:spec.pop("relaxation_s",None)
+            view=dict(slices={str(k):w.value() for k,(_,_,_,w) in self.planning.items()},
+                bore=self.bore_check.isChecked(),coils=self.coil_check.isChecked(),labels=self.label_check.isChecked(),
+                fov=self.fov_check.isChecked(),channel=self.channel.currentIndex(),opacity=self.opacity.value(),
+                margin=self.margin.value(),camera=[list(x) for x in self.plotter.camera_position],
+                settings_tab=self.settings.currentIndex(),split=self.split.sizes(),pulseq=self.pulseq_state)
+            write_session(Path(path).with_suffix(".json"),self._protocol(),self._hardware(),spec,view,self.current_preset,self.auto_field.isChecked())
+            self.side_status.setText("Complete configuration saved (source phantom referenced, no acquisition data).")
+        except Exception as exc:self._error("Save configuration",exc)
+
+    def _load_session(self):
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load complete configuration","","MRI session (*.json)")
+        if not path:return
+        try:
+            p,h,spec,view,preset,auto=read_session(path)
+            # Reject unsupported editor values instead of silently clipping.
+            for key,w in self.hwidgets.items():
+                x=getattr(h,key)
+                if isinstance(w,QtWidgets.QComboBox):
+                    if w.findText(x)<0:raise ValueError(f"Unknown setting {key}: {x}")
+                elif not w.minimum()<=x<=w.maximum():raise ValueError(f"Hardware setting {key} out of range.")
+            self._busy=True
+            try:
+                self._last_field=h.b0_t
+                self.auto_field.setChecked(False)
+                for key,w in self.hwidgets.items():
+                    x=getattr(h,key)
+                    if isinstance(w,QtWidgets.QComboBox):w.setCurrentText(x)
+                    else:w.setValue(x)
+                self.current_preset=preset; self.preset_select.setCurrentText(preset);self.pulseq_state=view.get("pulseq")
+                self._calibration_identity=None
+                if spec["kind"] in ("sphere","brain"):self._load_builtin(spec["kind"],float(spec.get("radius_mm",0)))
+                else:
+                    loader=(lambda:load_nifti(spec["path"],spec.get("frame"))) if spec["kind"]=="volume" else (lambda:load_mesh(spec["path"],spec["unit"]))
+                    self._load_model(loader,source=spec,restore=True)
+            finally:self._busy=False
+            self._calibration_identity=None
+            self._apply_protocol(p)
+            self.auto_field.setChecked(auto)
+            self._busy=True
+            try:
+                for k,(_,_,_,w) in self.planning.items():w.setValue(view["slices"][str(k)])
+                for key,w in (("bore",self.bore_check),("coils",self.coil_check),("labels",self.label_check),("fov",self.fov_check)):w.setChecked(view[key])
+                self.channel.setCurrentIndex(view["channel"]);self.opacity.setValue(view["opacity"])
+                self.margin.setValue(view["margin"]);self.plotter.camera_position=view["camera"]
+                self.settings.setCurrentIndex(view["settings_tab"]);self.split.setSizes(view["split"])
+            finally:self._busy=False
+            self._settings_changed();self._visibility();self.visual.setCurrentIndex(0)
+            self.side_status.setText("Complete configuration restored; previous scan results are not part of the session.")
+        except Exception as exc:self._error("Load configuration",exc)
+
+    def _pulseq_workbench(self):
+        if self.imported is not None and self.scanner.phantom.kind!="pd_volume":
+            self._error("Pulseq","Use a scannable phantom first.");return
+        try:
+            from .pulseq_workbench import PulseqDialog
+            d=PulseqDialog(self._protocol(),self._hardware(),self.scanner,self,state=self.pulseq_state); d.exec()
+            self.pulseq_state=d.state()
+        except Exception as exc:self._error("Pulseq workbench",exc)
 
     def _scan(self):
         if self.worker is not None or self.export_worker is not None:return
@@ -730,7 +914,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.No)
                     if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
         except Exception as exc:self._error("Cannot scan",exc);return
-        self.progress.setValue(0); self.side_status.setText(f"Simulating {h.simulation_engine} GRE…")
+        self.progress.setValue(0); self.side_status.setText(f"Simulating {h.simulation_engine} {p.family}…")
         self.cancel_scan_button.setEnabled(True); self.cancel_scan_button.show()
         self.settings.setEnabled(False); self.sidebar.setEnabled(False)
         self.worker=ScanThread(p,h,self.scanner,self)

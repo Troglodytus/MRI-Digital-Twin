@@ -155,8 +155,8 @@ def estimate_work(p,h,s):
     axes=sampling_axes(p,h,s)
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
     upper=int(np.prod([len(a) for a in axes],dtype=np.int64))*iso
-    lines=p.matrix[1]*p.matrix[2]*p.averages
-    adc=lines*p.matrix[0]*len(p.te_ms)
+    lines=p.shots_per_average*p.averages
+    adc=p.matrix[1]*p.matrix[2]*p.averages*p.matrix[0]*len(p.te_ms)
     return dict(spin_upper=upper,tr_count=lines+p.dummy_scans,adc_count=adc,
                 spin_adc_upper=upper*adc,simulated_time_s=(lines+p.dummy_scans)*p.tr_ms/1000)
 
@@ -215,6 +215,9 @@ def direct_encode(raw,p,h,s,tissues,fit,scale,progress=lambda x:None):
     there. Phase/partition moments are applied to each actual acquired line;
     the corresponding rewinds cancel these moments at the end of the TR.
     """
+    if p.family!="GRE":
+        from .sequence_bloch import encode_events
+        return encode_events(raw,p,h,s,tissues,fit,scale,progress)
     from .preview import loop_field
     xp,device=backend(h.fft_backend)
     t=timing(p,h,ky_index=0,kz_index=0)
