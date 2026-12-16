@@ -19,6 +19,12 @@ def write_session(path,p,h,phantom,view,preset,auto_field):
             try:return os.path.relpath(x,path.parent)
             except ValueError:return str(Path(x).resolve())
         spec["fraction_paths"]=[relative(x) for x in spec["fraction_paths"]]
+    if "relaxation_sources" in spec:
+        import os
+        def relative_map(s):
+            try:return dict(s,path=os.path.relpath(s["path"],path.parent))
+            except ValueError:return dict(s,path=str(Path(s["path"]).resolve()))
+        spec["relaxation_sources"]=[relative_map(s) for s in spec["relaxation_sources"]]
     doc=dict(schema=1,kind="MRI Digital Twin session",protocol=asdict(p),hardware=asdict(h),
              phantom=spec,view=view,preset=preset,auto_field=bool(auto_field))
     tmp=path.with_suffix(path.suffix+".tmp")
@@ -43,4 +49,7 @@ def read_session(path):
     if "fraction_paths" in spec:
         spec["fraction_paths"]=[str((path.parent/x).resolve()) for x in spec["fraction_paths"]]
         if any(not Path(x).is_file() for x in spec["fraction_paths"]):raise FileNotFoundError("Session tissue probability map missing.")
+    if "relaxation_sources" in spec:
+        spec["relaxation_sources"]=[dict(s,path=str((path.parent/s["path"]).resolve())) for s in spec["relaxation_sources"]]
+        if any(not Path(s["path"]).is_file() for s in spec["relaxation_sources"]):raise FileNotFoundError("Session relaxation map missing.")
     return p,h,spec,doc["view"],doc.get("preset","ME-GRE"),bool(doc.get("auto_field",True))

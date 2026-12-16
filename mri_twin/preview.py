@@ -61,6 +61,10 @@ def resource_estimate(p,s,h=None):
         spins=estimate_work(p,h,s)["spin_upper"]
         fine=n*h.supersampling**(2 if p.is_2d else 3)
         ram+=spins*(160+24*e)+fine*48
+    if getattr(s.phantom,"quantitative",False):disk+=12*n;ram+=24*n
+    if p.parallel_mode!="Off":
+        disk+=8*n*e*c
+        ram+=8*n*c+160*2**20
     return disk,ram
 
 
@@ -87,7 +91,9 @@ def coverage_warning(p,s,h=None):
 
 def validate_preview(p,h,s):
     t=timing(p,h)
+    if getattr(s.phantom,"quantitative",False) and h.simulation_engine!="Bloch":raise ValueError("Quantitative relaxation maps require Bloch mode.")
     if p.family!="GRE" and h.simulation_engine!="Bloch":raise ValueError("Spin Echo and EPI require the Bloch engine.")
+    if p.parallel_mode!="Off" and h.kspace_fraction_pct!=100:raise ValueError("Parallel imaging requires 100% k-space support; truncation is a separate experiment.")
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
         raise ValueError("Inner sphere must be smaller than outer sphere.")
@@ -152,7 +158,7 @@ def tissue_parameters(s,h):
                   t2_s=q.t2_s,t2star_s=getattr(q,"t2star_s",q.t2_s),offset_hz=df)]
     if q.kind=="pd_volume":
         if q.heterogeneous:tissues[0].update(name="CSF",pd=1.,t1_s=4.,t2_s=2.,t2star_s=.5)
-        else:tissues[0]["name"]="PD proxy / uniform relaxation"
+        else:tissues[0]["name"]="PD / voxelwise relaxation" if q.quantitative else "PD proxy / uniform relaxation"
     if q.inner_radius_m>0 or q.kind=="brain":
         tissues.append(dict(label=2,name="fat-like",pd=q.fat_proton_density,t1_s=q.fat_t1_s,
                       t2_s=q.fat_t2_s,t2star_s=q.fat_t2star_s,
@@ -249,6 +255,7 @@ def occupancy(axes,p,s,sl,tissues,h,return_pd=False):
 
 
 def acquire(p,h,s=None,progress=lambda x:None):
+    from .parallel import sampling,grappa,acquisition_stats
     s=s or Scanner()
     t=validate_preview(p,h,s)
     transform,backend=fft_engine(h.fft_backend)
@@ -261,6 +268,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
         labels=out.allocate("tissue_labels",shape,np.uint8)
         fractions=out.allocate("tissue_fractions",(len(tissues),*shape),np.float32)
         pd_map=out.allocate("relative_pd_map",shape,np.float32) if s.phantom.kind=="pd_volume" else None
+        relaxation_maps=[out.allocate(key,shape,np.float32) for key in ("t1_map_s","t2_map_s","t2star_map_s")] if getattr(s.phantom,"quantitative",False) else []
         pre=out.allocate("b0_pre_hz",shape,np.float32)
         post=out.allocate("b0_post_hz",shape,np.float32)
         b1=out.allocate("b1_scale_map",shape,np.float32)
@@ -274,6 +282,8 @@ def acquire(p,h,s=None,progress=lambda x:None):
                 pd_map[:,:,sl]=pd
             fractions[:,:,:,sl]=count
             total=count.sum(axis=0)
+            if relaxation_maps:
+                for dest,values in zip(relaxation_maps,s.phantom.relaxation_at(xyz*1e-3)):dest[:,:,sl]=np.where(total>0,values,0)
             dom=np.asarray([t["label"] for t in tissues],np.uint8)[count.argmax(axis=0)]
             labels[:,:,sl]=np.where(total>0,dom,0)
             a,b,c=maps_at(xyz,h,fit)
@@ -333,7 +343,10 @@ def acquire(p,h,s=None,progress=lambda x:None):
             m=np.zeros(n,bool); start=n//2-width//2; m[start:start+width]=True; masks.append(m)
             windows.append(np.hanning(n).astype(np.float32) if h.apodization=="Hann" and n>2 else np.ones(n,np.float32))
         mask=masks[0][:,None,None]&masks[1][None,:,None]&masks[2][None,None,:]
+        parallel_mask,_,acs=sampling(p)
+        mask=mask&parallel_mask[None,:,:]
         out.allocate("acquired_mask",shape,np.uint8)[:]=mask
+        if p.parallel_mode!="Off":out.allocate("acs_mask",shape,np.uint8)[:]=acs[None,:,:]
         window=windows[0][:,None,None]*windows[1][None,:,None]*windows[2][None,None,:]
         ghost=np.exp(1j*np.deg2rad(h.ghost_deg)/2*((-1.)**np.arange(shape[1]))).astype(np.complex64)
         rng=np.random.default_rng(h.seed)
@@ -390,10 +403,20 @@ def acquire(p,h,s=None,progress=lambda x:None):
                 if sigma:
                     k+=sigma*(rng.standard_normal(shape,dtype=np.float32)+1j*rng.standard_normal(shape,dtype=np.float32))
                 k[~mask]=0
-                image=transform(k*window,inverse=True)
-                combined[e]+=np.conj(sens[c])*image
-                del image
+                if p.parallel_mode=="Off":
+                    image=transform(k*window,inverse=True)
+                    combined[e]+=np.conj(sens[c])*image
+                    del image
             progress((90+int(9*(c+1)/nc)) if bloch_meta is not None else (30+int(60*(c+1)/nc)))
+        grappa_info=[]
+        if p.parallel_mode!="Off":
+            filled=out.allocate("reconstructed_kspace",raw.shape,np.complex64)
+            for e in range(ne):
+                values,info=grappa(raw[e],p); filled[e]=values;grappa_info.append(info);del values
+                for c in range(nc):
+                    image=transform(filled[e,c]*window,inverse=True)
+                    combined[e]+=np.conj(sens[c])*image
+                progress(99)
         mag=out.allocate("magnitude",(ne,*shape),np.float32)
         phase=out.allocate("phase_rad",(ne,*shape),np.float32)
         for e in range(ne):
@@ -409,6 +432,8 @@ def acquire(p,h,s=None,progress=lambda x:None):
             "coverage_warning":t["coverage_warning"],"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
             "frequency_bins_hz":centers.tolist() if bloch_meta is None else [],
             "engine":h.simulation_engine,"bloch":bloch_meta,
+            "parallel_imaging":dict(mode=p.parallel_mode,**acquisition_stats(p),calibration=grappa_info,
+                sampling="actual selected TRs in direct Cartesian Bloch; steady-state/analytical FFT evaluated then masked"),
             "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if bloch_meta is None and len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
             "model":(f"Bloch {p.family}; finite RF; explicit spin positions; "+bloch_meta["adc_generation"]+"; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),

@@ -34,11 +34,8 @@ def gradient_integral(waves,times):
 
 
 def line_order(p):
-    _,ny,nz=p.matrix
-    lines=[(y,z) for z in range(nz) for y in range(ny)]
-    if p.phase_order=="Centric":
-        lines.sort(key=lambda a:((a[0]-ny//2)**2+(a[1]-nz//2)**2,a[1],a[0]))
-    return lines
+    from .parallel import ordered_lines
+    return ordered_lines(p)
 
 
 def rf_phase(index,p):
@@ -162,7 +159,8 @@ def estimate_work(p,h,s):
     iso=h.bloch_isochromats if h.bloch_decay=="Isochromats (T2*)" else 1
     upper=int(np.prod([len(a) for a in axes],dtype=np.int64))*iso*(3 if getattr(s.phantom,"heterogeneous",False) else 1)
     lines=p.shots_per_average*p.averages
-    adc=p.matrix[1]*p.matrix[2]*p.averages*p.matrix[0]*len(p.te_ms)
+    from .parallel import acquisition_stats
+    adc=acquisition_stats(p)["acquired_lines"]*p.averages*p.matrix[0]*len(p.te_ms)
     return dict(spin_upper=upper,tr_count=lines+p.dummy_scans,adc_count=adc,
                 spin_adc_upper=upper*adc,simulated_time_s=(lines+p.dummy_scans)*p.tr_ms/1000)
 
@@ -202,6 +200,7 @@ def spin_chunks(p,h,s,tissues,fit):
         if mixed:density*=weights
         elif s.phantom.kind=="pd_volume":
             density*=s.phantom.pd_at(xyz*1e-3)
+        if getattr(s.phantom,"quantitative",False):t1,t2,t2star=s.phantom.relaxation_at(xyz*1e-3)
         valid=density>0
         xyz=xyz[valid]; density=density[valid]; t1=t1[valid]; t2=t2[valid]; t2star=t2star[valid]; delta=delta[valid]
         if not len(xyz):yield None;continue

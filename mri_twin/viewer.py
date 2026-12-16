@@ -17,6 +17,7 @@ from scipy.ndimage import map_coordinates
 from .geometry import Scanner, WaterSphere
 from .importers import load_mesh, load_nifti, nifti_frames
 from .pd_volume import PDVolume, discover_icbm_maps
+from .parallel import acquisition_stats
 from .protocol import Hardware, Protocol, timing, load_protocol, save_protocol
 from .preview import acquire, validate_preview, resource_estimate, coverage_warning
 from .bloch import estimate_work, ScanCancelled
@@ -137,13 +138,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.7")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.8")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.7"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.8"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -173,6 +174,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.localizer_button=button(g,"Run localizer / Auto FOV",self._localizer)
         self.scan_button=button(g,"SCAN  ▶",self._scan)
         self.scan_button.setStyleSheet("background:#186f7e;font-weight:bold;font-size:16px;padding:12px;")
+        self.scan_time_sidebar=QtWidgets.QLabel("Estimated scanner time: —"); self.scan_time_sidebar.setWordWrap(True); g.addWidget(self.scan_time_sidebar)
         self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
         self.export_button=button(g,"Export selected data…",self._export); self.export_button.setEnabled(False)
         side.addWidget(group)
@@ -212,12 +214,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result_map=QtWidgets.QComboBox(); self.result_map.addItems(["Rx magnitude","Rx phase","B0 before shim","B0 after shim","B1+ scale","Tissue labels","Mixed tissue fraction","Acquired k-space mask"])
         windowline.addWidget(self.result_map)
         windowline.addStretch()
-        self.voxel_info=QtWidgets.QLabel("Click a reconstructed image to inspect the same voxel across echoes.")
-        self.voxel_info.setWordWrap(True); self.voxel_info.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
-        rl.addWidget(self.voxel_info)
+        self.kspace_view=QtWidgets.QComboBox(); self.kspace_view.addItems(["Acquired k-space","GRAPPA-filled k-space"]); windowline.addWidget(self.kspace_view)
         self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
         self.visual.addTab(results,"Acquired images / k-space")
-        for w in (self.echo,self.result_coil,self.mag_window,self.result_map):
+        for w in (self.echo,self.result_coil,self.mag_window,self.result_map,self.kspace_view):
             (w.currentIndexChanged if isinstance(w,QtWidgets.QComboBox) else w.valueChanged).connect(self._draw_result)
         self.result_slice.valueChanged.connect(self._slice_changed)
         self.result_plane.currentIndexChanged.connect(self._plane_changed)
@@ -246,6 +246,7 @@ class MainWindow(QtWidgets.QMainWindow):
         material=QtWidgets.QComboBox();material.addItems(["Field-dependent","Fixed 3T"])
         self._add(hw,self.hwidgets,"tissue_defaults","Built-in tissue relaxation presets",material)
         material_btn=QtWidgets.QPushButton("Edit imported PD relaxation…"); material_btn.clicked.connect(self._edit_pd_relaxation); hw.addRow(material_btn)
+        map_btn=QtWidgets.QPushButton("Attach quantitative relaxation maps…"); map_btn.clicked.connect(self._attach_relaxation_maps); hw.addRow(map_btn)
 
         seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
         sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
@@ -286,7 +287,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(routine,self.pwidgets,"bandwidth_hz_px","Receiver bandwidth (Hz/pixel)",spin(10,10000,500,50))
         self._add(routine,self.pwidgets,"averages","Averages",integer(1,64,1))
         self.acquisition_mode=QtWidgets.QLabel(); routine.addRow("Acquisition",self.acquisition_mode)
-        routine.addRow("Acceleration",QtWidgets.QLabel("R = 1 (parallel imaging pending)"))
+        parallel=QtWidgets.QComboBox(); parallel.addItems(["Off","GRAPPA","CAIPIRINHA"])
+        self._add(routine,self.pwidgets,"parallel_mode","Parallel imaging",parallel)
+        self._add(routine,self.pwidgets,"accel_y","Acceleration Ry (phase)",integer(1,8,2))
+        self._add(routine,self.pwidgets,"accel_z","Acceleration Rz (partition)",integer(1,4,1))
+        self._add(routine,self.pwidgets,"caipi_shift","CAIPI shift (ky lines)",integer(0,7,1))
+        self._add(routine,self.pwidgets,"acs_y","ACS phase lines",integer(1,512,24))
+        self._add(routine,self.pwidgets,"acs_z","ACS partitions",integer(1,512,16))
+        self._add(routine,self.pwidgets,"grappa_lambda","GRAPPA regularization",spin(.000001,1,.001,.001,6))
+        self.parallel_info=QtWidgets.QLabel();self.parallel_info.setWordWrap(True);routine.addRow("Sampling",self.parallel_info)
         self.contrast_note=QtWidgets.QLabel(); self.contrast_note.setWordWrap(True); routine.addRow("Sequence description",self.contrast_note)
         self.scan_time=QtWidgets.QLabel(); routine.addRow("Nominal scan time",self.scan_time)
 
@@ -446,7 +455,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for k in ("carrier_offset_hz","uniform_b0_offset_hz","absorption_w_per_ut2",
                       "shim_zero_ppm","shim_x_ppm","shim_y_ppm","shim_z_ppm","shim_z2_ppm","shim_xy_ppm"):
                 self.hwidgets[k].setValue(0)
-            if self.scanner.phantom.kind=="pd_volume" and not self.scanner.phantom.heterogeneous:
+            if self.scanner.phantom.kind=="pd_volume" and not self.scanner.phantom.heterogeneous and not self.scanner.phantom.quantitative:
                 t1,t2,t2s=relaxation_defaults(h.b0_t)
                 self.scanner=replace(self.scanner,phantom=replace(self.scanner.phantom,t1_s=t1,t2_s=t2,t2star_s=t2s))
                 self.model_info.setText(f"{self.imported.name}\nRelative PD proxy · T1 {t1*1000:g}, T2 {t2*1000:g}, T2* {t2s*1000:g} ms")
@@ -469,6 +478,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 h=self._hardware()
             self._calibration_identity=ident
             t=timing(p,h)
+            stats=acquisition_stats(p); seconds=stats["nominal_scan_time_s"]; rounded=int(np.ceil(seconds))
+            estimate=f"{rounded//60:02d}:{rounded%60:02d} ({seconds:.2f} s)"
+            self.scan_time_sidebar.setText("Estimated scanner time: "+estimate if not t["errors"] else "Estimated scanner time: invalid timing")
+            self.parallel_info.setText(f"{stats['acquired_lines']:,}/{stats['total_lines']:,} lines · ACS {stats['acs_lines']:,} · effective R {stats['effective_acceleration']:.2f}")
             mode="2D" if p.is_2d else "3D"
             self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{p.name} · {mode} {p.family}\n{h.simulation_engine} · {len(p.te_ms)} image echo(es)")
             self.contrast_note.setText("Single-shot GRE-EPI; TE at central ky; line times vary; phase-order setting ignored." if p.family=="EPI" else "Finite excitation/refocusing; use intrinsic T2 or sampled isochromats." if p.family=="Spin Echo" else "Gradient echo; SWI/QSM presets acquire complex source images, not final SWI/QSM maps.")
@@ -484,10 +497,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
             if h.simulation_engine=="Bloch":
                 work=estimate_work(p,h,self.scanner)
-                self.scan_time.setText(f"{work['simulated_time_s']:.2f} s nominal scanner time (dummy TRs included; FFT mode assumes steady state)")
+                self.scan_time.setText(estimate+" · includes dummy TRs; excludes prescan")
                 self.work_info.setText((f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
             else:
-                self.scan_time.setText(f"{p.scan_time_s:.1f} s (ideal steady state; preparation excluded)")
+                self.scan_time.setText(estimate+" · nominal scanner time; analytical model assumes steady state")
                 self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
             self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
             disk,ram=resource_estimate(p,self.scanner,h)
@@ -505,11 +518,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 warning+=("\n" if warning else "")+"Spin Echo/EPI require Bloch mode."
             if h.simulation_engine=="Analytical" and p.rf_shape not in ("Auto","Rectangular"):
                 warning+=("\n" if warning else "")+"Analytical engine does not model the selected finite RF shape."
+            q=self.scanner.phantom
+            if getattr(q,"quantitative",False) and q.map_reference_b0_t is not None and abs(q.map_reference_b0_t-h.b0_t)>1e-6:
+                warning+=("\n" if warning else "")+f"Quantitative maps attached at {q.map_reference_b0_t:g} T; measured relaxation is not automatically rescaled to {h.b0_t:g} T."
             if warning:message+="\n"+warning
             self.validation.setText(message); self.validation.setStyleSheet("color:"+("#ffae91" if t["errors"] else "#edc16e" if warning else "#85d4ba"))
             self._draw_sequence(p,t); self._update_fov(p); self._refresh_views()
         except Exception as exc:
             self.validation.setText(str(exc)); self.validation.setStyleSheet("color:#ffae91")
+            self.scan_time_sidebar.setText("Estimated scanner time: invalid settings")
 
     def _draw_sequence(self,p,t):
         self.seq_fig.clear(); axs=self.seq_fig.subplots(5,1,sharex=True)
@@ -699,10 +716,42 @@ class MainWindow(QtWidgets.QMainWindow):
         for actor,_ in self.brain_actors:self.plotter.remove_actor(actor,reset_camera=False,render=False)
         self.brain_actors=[]
 
+    def _attach_relaxation_maps(self):
+        if self.imported is None or self.imported.kind!="volume":
+            self._error("Quantitative maps","First load a registered PD or M0 NIfTI.");return
+        d=QtWidgets.QDialog(self);d.setWindowTitle("Registered quantitative relaxation maps")
+        layout=QtWidgets.QFormLayout(d)
+        note=QtWidgets.QLabel("Use quantitative PD/M0 as the source image, not T1w/T2w. Maps must be registered to it. T1 and T2* required; T2 optional. Missing T2 uses max(uniform T2, T2*) as an explicit assumption. Invalid or inconsistent map voxels are excluded.")
+        note.setWordWrap(True);layout.addRow(note)
+        entries=[]
+        for key,label in (("T1","T1 / R1"),("T2","T2 / R2 (optional)"),("T2star","T2* / R2*")):
+            row=QtWidgets.QHBoxLayout(); field=QtWidgets.QLineEdit(); row.addWidget(field)
+            pick=QtWidgets.QPushButton("Browse…");row.addWidget(pick)
+            def choose(checked=False,w=field):
+                path,_=QtWidgets.QFileDialog.getOpenFileName(d,"Select registered map","","NIfTI (*.nii *.nii.gz)")
+                if path:w.setText(path)
+            pick.clicked.connect(choose)
+            unit=QtWidgets.QComboBox();unit.addItems(["ms","s","s^-1"]);row.addWidget(unit)
+            layout.addRow(label,row);entries.append((key,field,unit))
+        buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);layout.addRow(buttons)
+        if d.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
+        try:
+            src=[dict(parameter=k,path=w.text().strip(),unit=u.currentText()) for k,w,u in entries if w.text().strip()]
+            q=PDVolume.from_model(self.imported,*relaxation_defaults(self._hardware().b0_t)).with_relaxation_maps(self.imported,src,self._hardware().b0_t)
+            self.scanner=replace(self.scanner,phantom=q)
+            self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+            self.model_info.setText(f"{self.imported.name}\nPD + quantitative relaxation maps · valid PD coverage {100*q.valid_pd_fraction:.1f}%")
+            self._settings_changed()
+            self.side_status.setText("Voxelwise relaxation maps attached. Use measured field strength; source PD amplitude is normalized.")
+        except Exception as exc:self._error("Quantitative maps",exc)
+
     def _edit_pd_relaxation(self):
         if self.scanner.phantom.kind!="pd_volume":
             self._error("Relaxation","Load an imported NIfTI as a PD proxy first.");return
         q=self.scanner.phantom
+        if q.quantitative:
+            self._error("Relaxation","Reattach the quantitative maps to change relaxation properties.");return
         if q.heterogeneous:
             self._error("Relaxation","This phantom uses separate CSF, GM and WM properties, not uniform relaxation. Select Field-dependent or Fixed 3T in General / System.");return
         d=QtWidgets.QDialog(self);d.setWindowTitle("Uniform PD proxy relaxation")
@@ -757,6 +806,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 restored_proxy=PDVolume.from_model(model,*vals) if vals is not None else None
                 if restored_proxy is not None and source.get("fraction_paths"):
                     restored_proxy=restored_proxy.with_tissue_maps(model,source["fraction_paths"])
+                if restored_proxy is not None and source.get("relaxation_sources"):
+                    restored_proxy=restored_proxy.with_relaxation_maps(model,source["relaxation_sources"],source.get("map_reference_b0_t"))
             if model.kind=="mesh":actor=self.plotter.add_mesh(model.dataset,color="#55c8ef",opacity=alpha,smooth_shading=True,reset_camera=False)
             else:
                 # A GPU/VTK volume-rendering error must not prevent use of
@@ -782,7 +833,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 proxy=restored_proxy if restore else self._choose_pd_proxy(model,source)
                 if proxy is not None:
                     self.scanner=replace(self.scanner,phantom=proxy)
-                    self.model_info.setText(f"{model.name}\n{model.description}\n"+("ICBM tissue model · separate CSF / GM / WM populations" if proxy.heterogeneous else f"Relative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms"))
+                    self.model_info.setText(f"{model.name}\n{model.description}\n"+("PD + voxelwise relaxation maps" if proxy.quantitative else "ICBM tissue model · separate CSF / GM / WM populations" if proxy.heterogeneous else f"Relative PD proxy · T1 {proxy.t1_s*1000:g}, T2 {proxy.t2_s*1000:g}, T2* {proxy.t2star_s*1000:g} ms"))
                     self._settings_changed()
                     self.side_status.setText("Heterogeneous brain phantom ready." if proxy.heterogeneous else "PD proxy ready for H1 scan. Run localizer if needed.")
             except Exception as exc:
@@ -857,6 +908,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 q=self.scanner.phantom; spec["relaxation_s"]=[q.t1_s,q.t2_s,q.t2star_s]
                 if q.heterogeneous:spec["fraction_paths"]=list(q.fraction_paths)
                 else:spec.pop("fraction_paths",None)
+                if q.quantitative:
+                    spec["relaxation_sources"]=list(q.relaxation_sources);spec["map_reference_b0_t"]=q.map_reference_b0_t
+                else:
+                    spec.pop("relaxation_sources",None);spec.pop("map_reference_b0_t",None)
             elif self.imported is not None:spec.pop("relaxation_s",None)
             view=dict(slices={str(k):w.value() for k,(_,_,_,w) in self.planning.items()},
                 bore=self.bore_check.isChecked(),coils=self.coil_check.isChecked(),labels=self.label_check.isChecked(),
@@ -958,6 +1013,11 @@ class MainWindow(QtWidgets.QMainWindow):
             pd_index=self.result_map.findText(pd_label)
             if "relative_pd_map" in result and pd_index<0:self.result_map.addItem(pd_label)
             elif "relative_pd_map" not in result and pd_index>=0:self.result_map.removeItem(pd_index)
+            for title,key in (("T1 (ms)","t1_map_s"),("T2 (ms)","t2_map_s"),("T2* (ms)","t2star_map_s"),("ACS mask","acs_mask")):
+                ix=self.result_map.findText(title)
+                if key in result and ix<0:self.result_map.addItem(title)
+                elif key not in result and ix>=0:self.result_map.removeItem(ix)
+            self.kspace_view.setCurrentIndex(0); self.kspace_view.setEnabled("reconstructed_kspace" in result)
             # Fixed window across echoes, computed over material voxels in slabs
             # to avoid allocating another entire 4D array.
             labels=result["tissue_labels"]
@@ -1030,7 +1090,8 @@ class MainWindow(QtWidgets.QMainWindow):
             # np.take on the spatial volume gives the remaining axes in ascending order.
             def cut(a):
                 return np.take(a,idx[axis],axis=axis).T
-            raw=r["kspace"][e,c]; sens=r["receive_sensitivity"][c]
+            raw_key="reconstructed_kspace" if self.kspace_view.currentIndex()==1 and "reconstructed_kspace" in r else "kspace"
+            raw=r[raw_key][e,c]; sens=r["receive_sensitivity"][c]
             # Keep k-space axes distinct from spatial voxel coordinates.
             axs=self.result_fig.subplots(2,2).ravel()
             map_name=self.result_map.currentText()
@@ -1042,6 +1103,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 map_title=map_name+" (Hz, common scale)"; cmap="coolwarm"; low=-both; high=both
             elif map_name=="B1+ scale":map_data=cut(r["b1_scale_map"]); map_title="B1+ / nominal"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
             elif map_name=="Relative PD proxy":map_data=cut(r["relative_pd_map"]); map_title=map_name; cmap="gray"; low=0; high=1
+            elif map_name in ("T1 (ms)","T2 (ms)","T2* (ms)"):
+                key={"T1 (ms)":"t1_map_s","T2 (ms)":"t2_map_s","T2* (ms)":"t2star_map_s"}[map_name]
+                map_data=cut(r[key])*1000;map_title=map_name;cmap="viridis";low=0;high=max(1.,float(map_data.max()))
+            elif map_name=="ACS mask":map_data=r["acs_mask"][:,:,r["acs_mask"].shape[-1]//2].T;map_title="Central kz ACS mask";cmap="gray";low=0;high=1
             elif map_name=="Tissue labels":map_data=cut(r["tissue_labels"]); map_title="Tissue labels"; cmap="tab10"; low=0; high=9
             elif map_name=="Mixed tissue fraction":
                 fr=np.stack([cut(a) for a in r["tissue_fractions"]]); map_data=1-np.maximum(fr.max(axis=0),1-fr.sum(axis=0)); map_title="1 − dominant fraction (incl. air)"; cmap="magma"; low=0; high=1
@@ -1049,27 +1114,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 map_data=r["acquired_mask"][:,:,r["acquired_mask"].shape[-1]//2].T; map_title="Central kz sampling mask"; cmap="gray"; low=0; high=1
             values=[(cut(r["magnitude"][e]),f"Magnitude · {name} · shared window","gray",0,self.shared_peak*self.mag_window.value()/100,True),
                 (cut(r["phase_rad"][e]),f"Phase · {name} (rad)","twilight",-np.pi,np.pi,True),
-                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])).T,f"Log k-space · Rx {c+1} · central kz","gray",None,None,False),
-                (map_data,map_title,cmap,low,high,map_name!="Acquired k-space mask")]
+                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])).T,f"{'GRAPPA-filled' if raw_key=='reconstructed_kspace' else 'Acquired'} log k-space · Rx {c+1} · central kz","gray",None,None,False),
+                (map_data,map_title,cmap,low,high,map_name not in ("Acquired k-space mask","ACS mask"))]
             for a,(data,title,cmap,lo,hi,spatial) in zip(axs,values):
                 style_axis(a,title); a.imshow(data,origin="lower",cmap=cmap,vmin=lo,vmax=hi,interpolation="nearest")
                 a.set_xticks([]);a.set_yticks([])
                 if spatial:
                     self.result_axes[a]=True
                     a.axvline(idx[u],color=ACC,lw=.8); a.axhline(idx[v],color=ACC,lw=.8)
-            xyz=r["affine_mm"]@np.array([*idx,1.])
-            location=f"Voxel {idx} | scanner (mm): ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f})"
-            tissue={0:"air/background",1:"water / CSF",2:"fat-like",3:"gray matter-like",4:"white matter-like"}.get(int(r["tissue_labels"][idx]),"unknown")
-            if "relative_pd_map" in r:
-                if len(r["tissue_fractions"])==3:
-                    f=r["tissue_fractions"][(slice(None),*idx)]
-                    tissue+=f" · CSF/GM/WM {f[0]:.2f}/{f[1]:.2f}/{f[2]:.2f}"
-                else:tissue=f"PD proxy {r['relative_pd_map'][idx]:.4f}"
-            val=r["complex_image"][(e,*idx)]; coil=sens[idx]
-            lines=[location+f" | {tissue} | B0 {r['b0_post_hz'][idx]:+.3f} Hz · B1 scale {r['b1_scale_map'][idx]:.3f}",
-                   f"Selected echo: |M|={abs(val):.6g} a.u. · phase={np.angle(val):.5f} rad · Rx {c+1}: |C|={abs(coil):.5g}, phase={np.angle(coil):.5f} rad",
-                   "Across echoes: "+"  |  ".join(f"{te:g} ms: {r['magnitude'][(j,*idx)]:.6g} / {r['phase_rad'][(j,*idx)]:+.4f} rad" for j,te in enumerate(r["te_ms"]))]
-            self.voxel_info.setText("\n".join(lines))
+                    value=float(data[idx[v],idx[u]])
+                    unit=(" rad" if "phase" in title.lower() else " Hz" if "(Hz" in title else " ms" if "(ms)" in title else " a.u." if "Magnitude ·" in title else "")
+                    right=idx[u]<data.shape[1]/2; upper=idx[v]<data.shape[0]/2
+                    a.annotate(f"{value:.5g}{unit}",xy=(idx[u],idx[v]),xytext=(8 if right else -8,8 if upper else -8),textcoords="offset points",ha="left" if right else "right",va="bottom" if upper else "top",color="white",fontsize=9,bbox=dict(boxstyle="round,pad=.25",fc="#111925",ec=ACC,alpha=.88),clip_on=True)
         self.result_canvas.draw_idle()
 
     def _export(self):
@@ -1079,7 +1135,7 @@ class MainWindow(QtWidgets.QMainWindow):
         checks={}
         container=QtWidgets.QWidget(); l=QtWidgets.QVBoxLayout(container)
         for key,label in PRODUCTS.items():
-            if key=="relative_pd_map" and key not in self.result:continue
+            if key in ("relative_pd_map","reconstructed_kspace","acs_mask","t1_map_s","t2_map_s","t2star_map_s") and key not in self.result:continue
             w=QtWidgets.QCheckBox(label); w.setChecked(key in ("kspace","receive_sensitivity","nifti_magnitude","nifti_phase"))
             checks[key]=w; l.addWidget(w)
         l.addStretch(); layout.addWidget(scroll(container))

@@ -5,7 +5,9 @@ import numpy as np
 from scipy.fft import fftn, ifftn, fftshift, ifftshift
 
 PRODUCTS={
-    "kspace":"Complex k-space (all echoes and coils)",
+    "kspace":"Acquired complex k-space (missing samples zero)",
+    "reconstructed_kspace":"GRAPPA-filled k-space (all echoes and coils)",
+    "acs_mask":"Acquired ACS calibration mask",
     "coil_images":"Individual complex coil images (all echoes; reconstruction filter applied)",
     "complex_image":"Coil-combined complex images (all echoes)",
     "magnitude":"Magnitude (all echoes, NPY)",
@@ -15,7 +17,10 @@ PRODUCTS={
     "receive_phase":"Receive sensitivity phase maps (rad)",
     "tissue_labels":"Tissue labels (0 air / 1 water / 2 fat / 3 GM / 4 WM)",
     "tissue_fractions":"Subvoxel tissue volume fractions (tissue,x,y,z)",
-    "relative_pd_map":"Imported relative PD proxy (when available)",
+    "relative_pd_map":"Relative proton density map (when available)",
+    "t1_map_s":"T1 map (seconds)",
+    "t2_map_s":"T2 map (seconds; measured or assumed)",
+    "t2star_map_s":"T2* map (seconds)",
     "b0_pre_hz":"B0 before shim (Hz)",
     "b0_post_hz":"B0 after shim (Hz)",
     "b1_scale_map":"Relative B1+ map",
@@ -53,7 +58,7 @@ def export_selected(folder,result,keys):
         if k in result:
             np.save(folder/(k+".npy"),result[k],allow_pickle=False)
         elif k=="coil_images":
-            raw=result["kspace"]
+            raw=result.get("reconstructed_kspace",result["kspace"])
             shape=raw.shape[2:]
             window=1.
             if meta.get("hardware",{}).get("apodization")=="Hann":

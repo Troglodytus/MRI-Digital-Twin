@@ -96,6 +96,13 @@ class Protocol:
     refocus_ms: float = 4.0
     refocus_phase_deg: float = 90.0
     epi_spacing_ms: float = 1.5
+    parallel_mode: str = "Off"
+    accel_y: int = 2
+    accel_z: int = 1
+    caipi_shift: int = 1
+    acs_y: int = 24
+    acs_z: int = 16
+    grappa_lambda: float = .001
 
     @property
     def is_2d(self):
@@ -111,23 +118,25 @@ class Protocol:
 
     @property
     def shots_per_average(self):
-        return 1 if self.family=="EPI" else self.matrix[1]*self.matrix[2]
+        from .parallel import acquisition_stats
+        return acquisition_stats(self)["shots_per_average"]
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 4, "sequence": "MRI acquisition",
+    Path(path).write_text(json.dumps({"schema": 5, "sequence": "MRI acquisition",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition")):
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition"),(5,"MRI acquisition")):
         raise ValueError("Unsupported MRI Digital Twin protocol schema.")
     data = doc["protocol"]
     names={f.name for f in fields(Protocol)}
     added={"rf_spoiling_deg","dummy_scans","spoiling","phase_order","rf_shape","rf_tbw"}
     family_fields={"family","refocus_deg","refocus_ms","refocus_phase_deg","epi_spacing_ms"}
-    expected=names if doc["schema"]==4 else names-family_fields if doc["schema"]==3 else names-family_fields-added
+    parallel_fields={"parallel_mode","accel_y","accel_z","caipi_shift","acs_y","acs_z","grappa_lambda"}
+    expected=names if doc["schema"]==5 else names-parallel_fields if doc["schema"]==4 else names-parallel_fields-family_fields if doc["schema"]==3 else names-parallel_fields-family_fields-added
     if set(data)!=expected:
         raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
@@ -138,6 +147,8 @@ def load_protocol(path):
 
 
 def validate_parameters(p):
+    from .parallel import validate_parallel
+    validate_parallel(p)
     for name in ("fov_mm","matrix","center_mm"):
         if len(getattr(p,name)) != 3:
             raise ValueError(f"{name} must have three components.")
