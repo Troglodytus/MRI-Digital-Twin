@@ -138,3 +138,9 @@ Desktop defaults to **Steady-state FFT** under Simulation / Compute > Bloch enco
 - Run python -m pytest -q. Added tests for sampling/counts, GRAPPA data consistency, CAIPI lattice, reconstruction sanity, protocol and map conversion. Clinical accuracy, GPU performance and real-data validation are not established.
 
 Parallel imaging reference: Griswold et al., MRM 47:1202–1210 (2002), GRAPPA; Breuer et al., MRM 55:549–556 (2006), doi:10.1002/mrm.20787.
+
+## v0.9 — resizable planning and orthogonal acquisition viewer
+
+- Drag the handles between sidebar and workspace, upper visualization and lower settings, planning rows and each row's two panels, and sequence editor/form/waveform/event table. Planning columns can be resized independently per row. Complete configurations remember splitter positions; older files remain compatible.
+- Acquired images open in the four-panel overview. Single-click a panel to expand it or use the top view buttons; Overview returns to the 2×2 layout. Magnitude detail shows axial, sagittal and coronal side by side for 3D acquisitions, axial only for single-slice scans. Phase and selected map detail use the selected plane; k-space remains a frequency-space view with independent kz scroll.
+- Left drag navigates the crosshair within a spatial pane and changes the corresponding orthogonal slices. Wheel changes the pane's own normal slice. A short click in overview selects the voxel and opens detail; in detail it only selects the voxel. Shared voxel state and numeric crosshair annotations persist across layouts. Physical voxel aspect is preserved; image artists are updated in place during navigation. Acquired data and physics are unchanged.

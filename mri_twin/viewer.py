@@ -26,6 +26,7 @@ from .session import write_session, read_session
 from .pulseq_adapter import read_pulseq, compile_blocks, simulate_pulseq
 from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
+from .view_navigation import PLANES, move_crosshair, step_slice, is_drag
 
 
 BG="#111923"
@@ -45,6 +46,9 @@ QTabWidget::pane { border:1px solid #465765; }
 QHeaderView::section { background:#304252; }
 QProgressBar { border:1px solid #526b80; text-align:center; }
 QProgressBar::chunk { background:#308caa; }
+QSplitter::handle { background:#415464; }
+QSplitter::handle:hover { background:#55a9bf; }
+QPushButton:checked { background:#186f7e; border-color:#55d5e9; }
 """
 
 
@@ -79,6 +83,11 @@ def scroll(widget):
     s=QtWidgets.QScrollArea(); s.setWidgetResizable(True); s.setWidget(widget)
     s.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
     return s
+
+
+def splitter(orientation):
+    w=QtWidgets.QSplitter(orientation); w.setChildrenCollapsible(False); w.setHandleWidth(7)
+    return w
 
 
 def shell_mesh(inner,outer,length):
@@ -138,13 +147,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.8")
+        self.result_mode="overview"; self._result_press=None; self._result_layout=None; self._result_artists=[]; self.kspace_z=0
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.9")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
+        self.main_split=splitter(QtCore.Qt.Orientation.Horizontal); row.addWidget(self.main_split)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
-        sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setFixedWidth(244); row.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.8"))
+        sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setMinimumWidth(155); self.main_split.addWidget(sidebar_scroll)
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.9"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -181,13 +192,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
         side.addStretch()
 
-        self.split=QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical); row.addWidget(self.split,1)
+        self.split=splitter(QtCore.Qt.Orientation.Vertical); self.main_split.addWidget(self.split)
+        self.main_split.setStretchFactor(0,0); self.main_split.setStretchFactor(1,1); self.main_split.setSizes([244,1290])
         self.visual=QtWidgets.QTabWidget(); self.split.addWidget(self.visual)
-        plan=QtWidgets.QWidget(); grid=QtWidgets.QGridLayout(plan); grid.setSpacing(4); grid.setContentsMargins(3,3,3,3)
+        plan=QtWidgets.QWidget(); plan_layout=QtWidgets.QVBoxLayout(plan); plan_layout.setContentsMargins(3,3,3,3)
+        self.plan_split=splitter(QtCore.Qt.Orientation.Vertical); plan_layout.addWidget(self.plan_split)
+        self.plan_rows=[splitter(QtCore.Qt.Orientation.Horizontal) for _ in range(2)]
+        for w in self.plan_rows:self.plan_split.addWidget(w); w.setMinimumHeight(100)
         view3d=QtWidgets.QWidget(); v3=QtWidgets.QVBoxLayout(view3d); v3.setContentsMargins(0,0,0,0)
         v3.addWidget(QtWidgets.QLabel("  3D scanner / phantom / receive array"))
         self.plotter=QtInteractor(view3d); v3.addWidget(self.plotter.interactor,1)
-        grid.addWidget(view3d,0,0)
+        view3d.setMinimumSize(100,90); self.plan_rows[0].addWidget(view3d)
         self.planning={}
         for title,axis,pos in [("Sagittal",0,(0,1)),("Axial",2,(1,0)),("Coronal / frontal",1,(1,1))]:
             pane=QtWidgets.QWidget(); lay=QtWidgets.QVBoxLayout(pane); lay.setContentsMargins(0,0,0,0)
@@ -196,10 +211,18 @@ class MainWindow(QtWidgets.QMainWindow):
             w=spin(-1000,1000,0,2,1); line.addWidget(w); lay.addLayout(line)
             self.planning[axis]=(title,fig,cv,w); w.valueChanged.connect(self._refresh_views)
             cv.mpl_connect("button_press_event",lambda event,axis=axis:self._planning_click(event,axis))
-            grid.addWidget(pane,*pos)
-        for i in (0,1): grid.setRowStretch(i,1); grid.setColumnStretch(i,1)
+            pane.setMinimumSize(100,90); self.plan_rows[pos[0]].addWidget(pane)
+        for w in self.plan_rows:
+            w.setStretchFactor(0,1); w.setStretchFactor(1,1); w.setSizes([600,600])
+        self.plan_split.setStretchFactor(0,1); self.plan_split.setStretchFactor(1,1); self.plan_split.setSizes([300,300])
         self.visual.addTab(plan,"Planning / Localizer")
         results=QtWidgets.QWidget(); rl=QtWidgets.QVBoxLayout(results)
+        navigation=QtWidgets.QHBoxLayout(); rl.addLayout(navigation)
+        self.result_buttons={}
+        for mode,label in (("overview","Overview"),("magnitude","Magnitude / 3 planes"),("phase","Phase"),("kspace","Log k-space"),("map","Rx / map")):
+            b=button(navigation,label,lambda checked=False,m=mode:self._set_result_mode(m)); b.setCheckable(True); self.result_buttons[mode]=b
+        self.result_buttons["overview"].setChecked(True)
+        navigation.addStretch()
         toolbar=QtWidgets.QHBoxLayout(); rl.addLayout(toolbar)
         toolbar.addWidget(QtWidgets.QLabel("Echo")); self.echo=QtWidgets.QComboBox(); toolbar.addWidget(self.echo)
         toolbar.addWidget(QtWidgets.QLabel("Plane"))
@@ -215,6 +238,7 @@ class MainWindow(QtWidgets.QMainWindow):
         windowline.addWidget(self.result_map)
         windowline.addStretch()
         self.kspace_view=QtWidgets.QComboBox(); self.kspace_view.addItems(["Acquired k-space","GRAPPA-filled k-space"]); windowline.addWidget(self.kspace_view)
+        self.result_hint=QtWidgets.QLabel("Click a panel to enlarge. Drag crosshair to navigate; wheel changes slice."); self.result_hint.setWordWrap(True); rl.addWidget(self.result_hint)
         self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
         self.visual.addTab(results,"Acquired images / k-space")
         for w in (self.echo,self.result_coil,self.mag_window,self.result_map,self.kspace_view):
@@ -222,6 +246,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result_slice.valueChanged.connect(self._slice_changed)
         self.result_plane.currentIndexChanged.connect(self._plane_changed)
         self.result_canvas.mpl_connect("button_press_event",self._result_click)
+        self.result_canvas.mpl_connect("motion_notify_event",self._result_motion)
+        self.result_canvas.mpl_connect("button_release_event",self._result_release)
+        self.result_canvas.mpl_connect("scroll_event",self._result_scroll)
+        self.result_canvas.mpl_connect("figure_leave_event",lambda event:setattr(self,"_result_press",None))
         self._draw_result()
 
         lower=QtWidgets.QWidget(); ll=QtWidgets.QVBoxLayout(lower); ll.setContentsMargins(0,0,0,0)
@@ -248,9 +276,10 @@ class MainWindow(QtWidgets.QMainWindow):
         material_btn=QtWidgets.QPushButton("Edit imported PD relaxation…"); material_btn.clicked.connect(self._edit_pd_relaxation); hw.addRow(material_btn)
         map_btn=QtWidgets.QPushButton("Attach quantitative relaxation maps…"); map_btn.clicked.connect(self._attach_relaxation_maps); hw.addRow(map_btn)
 
-        seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq)
+        seq=QtWidgets.QWidget(); sl=QtWidgets.QHBoxLayout(seq); sl.setContentsMargins(3,3,3,3)
+        self.sequence_split=splitter(QtCore.Qt.Orientation.Horizontal); sl.addWidget(self.sequence_split)
         sw=QtWidgets.QWidget(); sf=QtWidgets.QFormLayout(sw)
-        sl.addWidget(scroll(sw),1)
+        self.sequence_split.addWidget(scroll(sw))
         self.preset_select=QtWidgets.QComboBox(); self.preset_select.addItems(list(PRESET_NAMES)); sf.addRow("Protocol library",self.preset_select)
         preset_row=QtWidgets.QHBoxLayout(); button(preset_row,"Apply preset",self._apply_selected_preset); sf.addRow(preset_row)
         self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
@@ -275,10 +304,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(sf,self.pwidgets,"refocus_phase_deg","Refocusing relative phase (°; SE)",spin(-360,360,90,5,2))
         self._add(sf,self.pwidgets,"epi_spacing_ms","EPI echo spacing (ms)",spin(.05,100,1.5,.1,3))
         seq_right=QtWidgets.QWidget(); seq_layout=QtWidgets.QVBoxLayout(seq_right); seq_layout.setContentsMargins(0,0,0,0)
-        self.seq_fig,self.seq_canvas=canvas(); seq_layout.addWidget(self.seq_canvas,3)
+        self.sequence_detail_split=splitter(QtCore.Qt.Orientation.Vertical); seq_layout.addWidget(self.sequence_detail_split)
+        self.seq_fig,self.seq_canvas=canvas(); self.sequence_detail_split.addWidget(self.seq_canvas)
         self.event_table=QtWidgets.QTableWidget(0,5); self.event_table.setHorizontalHeaderLabels(["Event","Start (ms)","End (ms)","Amplitude / samples","Detail"]); self.event_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.event_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch); seq_layout.addWidget(self.event_table,1)
-        sl.addWidget(seq_right,2)
+        self.event_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch); self.sequence_detail_split.addWidget(self.event_table)
+        self.sequence_detail_split.setSizes([240,80]); self.sequence_split.addWidget(seq_right)
+        self.sequence_split.setSizes([400,800])
         self.settings.addTab(seq,"Sequence Editor")
 
         routine=self._form_tab("Routine / Contrast")
@@ -917,7 +948,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 bore=self.bore_check.isChecked(),coils=self.coil_check.isChecked(),labels=self.label_check.isChecked(),
                 fov=self.fov_check.isChecked(),channel=self.channel.currentIndex(),opacity=self.opacity.value(),
                 margin=self.margin.value(),camera=[list(x) for x in self.plotter.camera_position],
-                settings_tab=self.settings.currentIndex(),split=self.split.sizes(),pulseq=self.pulseq_state)
+                settings_tab=self.settings.currentIndex(),split=self.split.sizes(),pulseq=self.pulseq_state,
+                main_split=self.main_split.sizes(),plan_split=self.plan_split.sizes(),plan_rows=[w.sizes() for w in self.plan_rows],
+                sequence_split=self.sequence_split.sizes(),sequence_detail_split=self.sequence_detail_split.sizes())
             write_session(Path(path).with_suffix(".json"),self._protocol(),self._hardware(),spec,view,self.current_preset,self.auto_field.isChecked())
             self.side_status.setText("Complete configuration saved (source phantom referenced, no acquisition data).")
         except Exception as exc:self._error("Save configuration",exc)
@@ -958,6 +991,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.channel.setCurrentIndex(view["channel"]);self.opacity.setValue(view["opacity"])
                 self.margin.setValue(view["margin"]);self.plotter.camera_position=view["camera"]
                 self.settings.setCurrentIndex(view["settings_tab"]);self.split.setSizes(view["split"])
+                for key,w in (("main_split",self.main_split),("plan_split",self.plan_split),("sequence_split",self.sequence_split),("sequence_detail_split",self.sequence_detail_split)):
+                    if key in view:w.setSizes(view[key])
+                for w,sizes in zip(self.plan_rows,view.get("plan_rows",[])):w.setSizes(sizes)
             finally:self._busy=False
             self._settings_changed();self._visibility();self.visual.setCurrentIndex(0)
             self.side_status.setText("Complete configuration restored; previous scan results are not part of the session.")
@@ -1006,7 +1042,10 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.result=result
             shape=result["complex_image"].shape[1:]
-            self.voxel=tuple(n//2 for n in shape)
+            self.voxel=tuple(n//2 for n in shape); self.kspace_z=shape[2]//2
+            self._result_press=None; self._result_layout=None
+            self.result_mode="overview"
+            for key,b in self.result_buttons.items():b.setChecked(key=="overview")
             self.result_plane.setEnabled(shape[2]>1)
             if shape[2]==1:self.result_plane.setCurrentIndex(0)
             pd_label="Relative PD proxy"
@@ -1050,7 +1089,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if worker:worker.deleteLater()
 
     def _plane(self):
-        return [(2,0,1),(0,1,2),(1,0,2)][self.result_plane.currentIndex()]
+        return PLANES[self.result_plane.currentText()]
 
     def _sync_slice(self):
         if self.result is None:return
@@ -1060,72 +1099,161 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result_slice.setValue(self.voxel[axis])
         self.result_slice.blockSignals(blocked)
 
-    def _plane_changed(self,*args):
-        if self._result_updating:return
-        self._sync_slice(); self._draw_result()
-
     def _slice_changed(self,value):
         if self._result_updating or self.result is None:return
         axis,_,_=self._plane(); loc=list(self.voxel); loc[axis]=value
         self.voxel=tuple(loc); self._draw_result()
 
-    def _result_click(self,event):
-        if self.result is None or event.button!=1 or event.inaxes not in self.result_axes or event.xdata is None or event.ydata is None:return
-        axis,u,v=self._plane()
-        shape=self.result["complex_image"].shape[1:]
-        x=int(np.floor(event.xdata+.5)); y=int(np.floor(event.ydata+.5))
-        if not (0<=x<shape[u] and 0<=y<shape[v]):return
-        loc=list(self.voxel); loc[u]=x; loc[v]=y; self.voxel=tuple(loc)
+    def _plane_changed(self,*args):
+        if self._result_updating:return
+        self._sync_slice(); self._draw_result()
+
+    def _set_result_mode(self,mode):
+        self.result_mode=mode; self._result_press=None
+        for key,b in self.result_buttons.items():b.setChecked(key==mode)
         self._draw_result()
+
+    def _navigate_result(self,event,plane):
+        if plane is None or event.xdata is None or event.ydata is None:return
+        shape=self.result["complex_image"].shape[1:]
+        loc=move_crosshair(self.voxel,shape,plane,event.xdata,event.ydata)
+        if loc!=self.voxel:
+            self.voxel=loc; self._sync_slice(); self._draw_result()
+
+    def _result_click(self,event):
+        if self.result is None or event.button!=1 or event.inaxes not in self.result_axes:return
+        kind,plane=self.result_axes[event.inaxes]
+        self._result_press=dict(axes=event.inaxes,kind=kind,plane=plane,x=event.x,y=event.y,drag=False)
+        if self.result_mode=="magnitude" and plane is not None:
+            name=next(k for k,p in PLANES.items() if p==plane)
+            blocked=self.result_plane.blockSignals(True);self.result_plane.setCurrentText(name);self.result_plane.blockSignals(blocked)
+            self._sync_slice()
+        if self.result_mode!="overview":self._navigate_result(event,plane)
+
+    def _result_motion(self,event):
+        press=self._result_press
+        if press is None or event.inaxes is not press["axes"]:return
+        if not press["drag"] and is_drag(press["x"],press["y"],event.x,event.y):press["drag"]=True
+        if press["drag"]:self._navigate_result(event,press["plane"])
+
+    def _result_release(self,event):
+        press=self._result_press; self._result_press=None
+        if press is None or event.button!=1 or event.inaxes is not press["axes"]:return
+        if press["drag"] or is_drag(press["x"],press["y"],event.x,event.y):
+            self._navigate_result(event,press["plane"]);return
+        self._navigate_result(event,press["plane"])
+        if self.result_mode=="overview":self._set_result_mode(press["kind"])
+
+    def _result_scroll(self,event):
+        if self.result is None or event.inaxes not in self.result_axes:return
+        kind,plane=self.result_axes[event.inaxes]
+        if not event.step:return
+        step=int(np.sign(event.step))*max(1,int(abs(event.step)))
+        shape=self.result["complex_image"].shape[1:]
+        if plane is not None:
+            if self.result_mode=="magnitude":
+                name=next(k for k,p in PLANES.items() if p==plane)
+                blocked=self.result_plane.blockSignals(True);self.result_plane.setCurrentText(name);self.result_plane.blockSignals(blocked)
+            self.voxel=step_slice(self.voxel,shape,plane,step);self._sync_slice()
+        elif kind=="kspace":self.kspace_z=int(np.clip(self.kspace_z+step,0,shape[2]-1))
+        else:return
+        self._draw_result()
+
+    def _result_spec(self,kind,plane=None):
+        r=self.result; e=max(0,self.echo.currentIndex()); c=self.result_coil.value()-1
+        idx=self.voxel; name=next((k for k,v in PLANES.items() if v==plane),"")
+        def cut(a):return np.take(a,idx[plane[0]],axis=plane[0]).T
+        if kind=="magnitude":
+            return cut(r["magnitude"][e]),f"Magnitude · {name}","gray",0,self.shared_peak*self.mag_window.value()/100," a.u.",plane
+        if kind=="phase":
+            return cut(r["phase_rad"][e]),f"Phase · {name} (rad)","twilight",-np.pi,np.pi," rad",plane
+        if kind=="kspace":
+            filled=self.kspace_view.currentIndex()==1 and "reconstructed_kspace" in r
+            raw=r["reconstructed_kspace" if filled else "kspace"][e,c]
+            data=np.log1p(np.abs(raw[:,:,self.kspace_z])).T
+            return data,f"{'GRAPPA-filled' if filled else 'Acquired'} log k-space · Rx {c+1} · kz {self.kspace_z}","gray",0,max(float(data.max()),1e-12),"",None
+        map_name=self.result_map.currentText(); sens=r["receive_sensitivity"][c]
+        if map_name=="Rx magnitude":
+            data=np.abs(cut(sens));title=f"Rx {c+1} sensitivity";cmap="viridis";lo=0;hi=max(1.,float(data.max()));unit=""
+        elif map_name=="Rx phase":
+            data=np.angle(cut(sens));title=f"Rx {c+1} phase (rad)";cmap="twilight";lo=-np.pi;hi=np.pi;unit=" rad"
+        elif map_name.startswith("B0"):
+            data=cut(r["b0_pre_hz" if map_name=="B0 before shim" else "b0_post_hz"])
+            hi=max(float(np.max(np.abs(cut(r["b0_pre_hz"])))),float(np.max(np.abs(cut(r["b0_post_hz"])))),1e-6)
+            title=map_name+" (Hz, common scale)";cmap="coolwarm";lo=-hi;unit=" Hz"
+        elif map_name=="B1+ scale":
+            data=cut(r["b1_scale_map"]);title="B1+ / nominal";cmap="viridis";lo=0;hi=max(1.,float(data.max()));unit=""
+        elif map_name=="Relative PD proxy":
+            data=cut(r["relative_pd_map"]);title=map_name;cmap="gray";lo=0;hi=1;unit=""
+        elif map_name in ("T1 (ms)","T2 (ms)","T2* (ms)"):
+            key={"T1 (ms)":"t1_map_s","T2 (ms)":"t2_map_s","T2* (ms)":"t2star_map_s"}[map_name]
+            data=cut(r[key])*1000;title=map_name;cmap="viridis";lo=0;hi=max(1.,float(data.max()));unit=" ms"
+        elif map_name=="Tissue labels":
+            data=cut(r["tissue_labels"]);title=map_name;cmap="tab10";lo=0;hi=9;unit=""
+        elif map_name=="Mixed tissue fraction":
+            fr=np.stack([cut(a) for a in r["tissue_fractions"]]);data=1-np.maximum(fr.max(axis=0),1-fr.sum(axis=0))
+            title="1 − dominant fraction (incl. air)";cmap="magma";lo=0;hi=1;unit=""
+        else:
+            key="acs_mask" if map_name=="ACS mask" else "acquired_mask"
+            data=r[key][:,:,r[key].shape[-1]//2].T
+            return data,"Central kz "+map_name,"gray",0,1,"",None
+        return data,title+" · "+name,cmap,lo,hi,unit,plane
 
     def _draw_result(self,*args):
         if self._result_updating:return
-        self.result_fig.clear(); self.result_axes={}
         if self.result is None:
-            ax=self.result_fig.add_subplot(111); ax.set_facecolor(BG); ax.axis("off")
-            ax.text(.5,.5,"No acquisition yet\nRun localizer, verify timing, then press SCAN.",color=FG,ha="center",va="center",transform=ax.transAxes)
+            if self._result_layout!="empty":
+                self.result_fig.clear();self.result_axes={};self._result_artists=[];self._result_layout="empty"
+                ax=self.result_fig.add_subplot(111);ax.set_facecolor(BG);ax.axis("off")
+                ax.text(.5,.5,"No acquisition yet\nRun localizer, verify timing, then press SCAN.",color=FG,ha="center",va="center",transform=ax.transAxes)
+            self.result_canvas.draw_idle();return
+        plane=self._plane(); shape=self.result["complex_image"].shape[1:]
+        if self.result_mode=="overview":
+            panels=[("magnitude",plane),("phase",plane),("kspace",None),("map",plane)]; rows,cols=2,2
+            hint="Click any panel to enlarge • drag spatial crosshair • scroll to change slice"
+        elif self.result_mode=="magnitude":
+            panels=[("magnitude",PLANES[n]) for n in ("Axial","Sagittal","Coronal")] if shape[2]>1 else [("magnitude",PLANES["Axial"])]
+            rows,cols=1,len(panels)
+            hint="Drag in any view to navigate the other planes • scroll to change the current plane • Overview to return"
+            if shape[2]==1:hint="Single acquired slice: only axial anatomy available • Overview to return"
         else:
-            r=self.result; e=max(0,self.echo.currentIndex()); c=self.result_coil.value()-1
-            axis,u,v=self._plane(); idx=self.voxel; name=self.result_plane.currentText()
-            # np.take on the spatial volume gives the remaining axes in ascending order.
-            def cut(a):
-                return np.take(a,idx[axis],axis=axis).T
-            raw_key="reconstructed_kspace" if self.kspace_view.currentIndex()==1 and "reconstructed_kspace" in r else "kspace"
-            raw=r[raw_key][e,c]; sens=r["receive_sensitivity"][c]
-            # Keep k-space axes distinct from spatial voxel coordinates.
-            axs=self.result_fig.subplots(2,2).ravel()
-            map_name=self.result_map.currentText()
-            if map_name=="Rx magnitude": map_data=np.abs(cut(sens)); map_title=f"Rx {c+1} sensitivity (relative)"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
-            elif map_name=="Rx phase":map_data=np.angle(cut(sens)); map_title=f"Rx {c+1} phase (rad)"; cmap="twilight"; low=-np.pi; high=np.pi
-            elif map_name.startswith("B0"):
-                map_data=cut(r["b0_pre_hz" if map_name=="B0 before shim" else "b0_post_hz"])
-                both=max(float(np.max(np.abs(cut(r["b0_pre_hz"])))),float(np.max(np.abs(cut(r["b0_post_hz"])))),1e-6)
-                map_title=map_name+" (Hz, common scale)"; cmap="coolwarm"; low=-both; high=both
-            elif map_name=="B1+ scale":map_data=cut(r["b1_scale_map"]); map_title="B1+ / nominal"; cmap="viridis"; low=0; high=max(1.,float(map_data.max()))
-            elif map_name=="Relative PD proxy":map_data=cut(r["relative_pd_map"]); map_title=map_name; cmap="gray"; low=0; high=1
-            elif map_name in ("T1 (ms)","T2 (ms)","T2* (ms)"):
-                key={"T1 (ms)":"t1_map_s","T2 (ms)":"t2_map_s","T2* (ms)":"t2star_map_s"}[map_name]
-                map_data=cut(r[key])*1000;map_title=map_name;cmap="viridis";low=0;high=max(1.,float(map_data.max()))
-            elif map_name=="ACS mask":map_data=r["acs_mask"][:,:,r["acs_mask"].shape[-1]//2].T;map_title="Central kz ACS mask";cmap="gray";low=0;high=1
-            elif map_name=="Tissue labels":map_data=cut(r["tissue_labels"]); map_title="Tissue labels"; cmap="tab10"; low=0; high=9
-            elif map_name=="Mixed tissue fraction":
-                fr=np.stack([cut(a) for a in r["tissue_fractions"]]); map_data=1-np.maximum(fr.max(axis=0),1-fr.sum(axis=0)); map_title="1 − dominant fraction (incl. air)"; cmap="magma"; low=0; high=1
-            else:
-                map_data=r["acquired_mask"][:,:,r["acquired_mask"].shape[-1]//2].T; map_title="Central kz sampling mask"; cmap="gray"; low=0; high=1
-            values=[(cut(r["magnitude"][e]),f"Magnitude · {name} · shared window","gray",0,self.shared_peak*self.mag_window.value()/100,True),
-                (cut(r["phase_rad"][e]),f"Phase · {name} (rad)","twilight",-np.pi,np.pi,True),
-                (np.log1p(np.abs(raw[:,:,raw.shape[-1]//2])).T,f"{'GRAPPA-filled' if raw_key=='reconstructed_kspace' else 'Acquired'} log k-space · Rx {c+1} · central kz","gray",None,None,False),
-                (map_data,map_title,cmap,low,high,map_name not in ("Acquired k-space mask","ACS mask"))]
-            for a,(data,title,cmap,lo,hi,spatial) in zip(axs,values):
-                style_axis(a,title); a.imshow(data,origin="lower",cmap=cmap,vmin=lo,vmax=hi,interpolation="nearest")
-                a.set_xticks([]);a.set_yticks([])
-                if spatial:
-                    self.result_axes[a]=True
-                    a.axvline(idx[u],color=ACC,lw=.8); a.axhline(idx[v],color=ACC,lw=.8)
-                    value=float(data[idx[v],idx[u]])
-                    unit=(" rad" if "phase" in title.lower() else " Hz" if "(Hz" in title else " ms" if "(ms)" in title else " a.u." if "Magnitude ·" in title else "")
-                    right=idx[u]<data.shape[1]/2; upper=idx[v]<data.shape[0]/2
-                    a.annotate(f"{value:.5g}{unit}",xy=(idx[u],idx[v]),xytext=(8 if right else -8,8 if upper else -8),textcoords="offset points",ha="left" if right else "right",va="bottom" if upper else "top",color="white",fontsize=9,bbox=dict(boxstyle="round,pad=.25",fc="#111925",ec=ACC,alpha=.88),clip_on=True)
+            panels=[(self.result_mode,None if self.result_mode=="kspace" else plane)]; rows,cols=1,1
+            hint="Scroll to browse kz partitions • Overview to return" if self.result_mode=="kspace" else "Drag crosshair • scroll to change slice • choose plane above • Overview to return"
+        if self.result_hint.text()!=hint:self.result_hint.setText(hint)
+        specs=[self._result_spec(kind,p) for kind,p in panels]
+        layout=(self.result_mode,rows,cols,tuple((kind,spec[-1],spec[0].shape) for (kind,_),spec in zip(panels,specs)))
+        spacing=np.linalg.norm(self.result["affine_mm"][:3,:3],axis=0)
+        if layout!=self._result_layout:
+            self.result_fig.clear();self.result_axes={};self._result_artists=[];self._result_layout=layout
+            axs=self.result_fig.subplots(rows,cols,squeeze=False).ravel()
+            for a,(kind,_),spec in zip(axs,panels,specs):
+                data,title,cmap,lo,hi,unit,p=spec
+                style_axis(a,title); a.set_xticks([]);a.set_yticks([])
+                aspect=float(spacing[p[2]]/spacing[p[1]]) if p is not None else "equal"
+                image=a.imshow(data,origin="lower",cmap=cmap,vmin=lo,vmax=hi,interpolation="nearest",aspect=aspect)
+                self.result_axes[a]=(kind,p)
+                cross=None
+                if p is not None:
+                    _,u,v=p; x,y=self.voxel[u],self.voxel[v]
+                    line_x=a.axvline(x,color=ACC,lw=.8);line_y=a.axhline(y,color=ACC,lw=.8)
+                    label=a.annotate("",xy=(x,y),xytext=(8,8),textcoords="offset points",color="white",fontsize=9,
+                        bbox=dict(boxstyle="round,pad=.25",fc="#111925",ec=ACC,alpha=.88),clip_on=True)
+                    cross=(line_x,line_y,label)
+                self._result_artists.append((a,image,cross))
+        # Update existing artists instead of rebuilding axes during a drag.
+        for (a,image,cross),spec in zip(self._result_artists,specs):
+            data,title,cmap,lo,hi,unit,p=spec
+            image.set_data(data);image.set_cmap(cmap);image.set_clim(lo,hi)
+            if p is not None:
+                axis,u,v=p; x,y=self.voxel[u],self.voxel[v]
+                a.set_title(f"{title} · slice {self.voxel[axis]+1}/{shape[axis]}",color=FG,fontsize=9,loc="left")
+                line_x,line_y,label=cross
+                line_x.set_xdata([x,x]);line_y.set_ydata([y,y])
+                label.xy=(x,y);right=x<data.shape[1]/2;upper=y<data.shape[0]/2
+                label.set_position((8 if right else -8,8 if upper else -8))
+                label.set_ha("left" if right else "right");label.set_va("bottom" if upper else "top")
+                label.set_text(f"{float(data[y,x]):.5g}{unit}")
+            else:a.set_title(title,color=FG,fontsize=9,loc="left")
         self.result_canvas.draw_idle()
 
     def _export(self):
