@@ -609,7 +609,7 @@ class MainWindow(QtWidgets.QMainWindow):
             show_points=False,always_visible=True,text_color="white")
         self.labels.SetVisibility(False)
         p.add_mesh(pv.Arrow(start=(-185,0,-80),direction=(0,0,1),scale=150),color="#a4e7a1")
-        p.add_point_labels([[-185,0,90]],["B0 +z"],show_points=False,font_size=12)
+        p.add_point_labels([[-185.0,0.0,90.0]],["B0 +z"],show_points=False,font_size=12)
         self.fov_actor=None
 
     def _update_fov(self,p):
