@@ -26,7 +26,7 @@ def test_field_adaptation_preserves_geometry_and_hardware():
     h=Hardware(b0_t=7.)
     q=adapt_protocol(p,h,"SWI")
     assert q.matrix==p.matrix and q.fov_mm==p.fov_mm and q.center_mm==p.center_mm
-    assert q.te_ms==(15.,)
+    assert q.te_ms==(4.,8.,12.,16.)
     assert h.gradient_max_mt_m==80.
     assert relaxation_defaults(7.)[0]>relaxation_defaults(3.)[0]
 

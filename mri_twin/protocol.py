@@ -103,6 +103,12 @@ class Protocol:
     acs_y: int = 24
     acs_z: int = 16
     grappa_lambda: float = .001
+    mp_cycle_ms: float = 5000.
+    mp_ti1_ms: float = 700.
+    mp_ti2_ms: float = 2500.
+    mp_flip2_deg: float = 5.
+    mp_inversion_efficiency: float = .96
+    mp_inversion_ms: float = 10.
 
     @property
     def is_2d(self):
@@ -114,7 +120,7 @@ class Protocol:
 
     @property
     def scan_time_s(self):
-        return self.tr_ms/1000 * self.shots_per_average*self.averages
+        return (self.mp_cycle_ms if self.family=="MP2RAGE" else self.tr_ms)/1000 * self.shots_per_average*self.averages
 
     @property
     def shots_per_average(self):
@@ -123,20 +129,22 @@ class Protocol:
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 5, "sequence": "MRI acquisition",
+    Path(path).write_text(json.dumps({"schema": 6, "sequence": "MRI acquisition",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition"),(5,"MRI acquisition")):
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition"),(5,"MRI acquisition"),(6,"MRI acquisition")):
         raise ValueError("Unsupported MRI Digital Twin protocol schema.")
     data = doc["protocol"]
     names={f.name for f in fields(Protocol)}
     added={"rf_spoiling_deg","dummy_scans","spoiling","phase_order","rf_shape","rf_tbw"}
     family_fields={"family","refocus_deg","refocus_ms","refocus_phase_deg","epi_spacing_ms"}
     parallel_fields={"parallel_mode","accel_y","accel_z","caipi_shift","acs_y","acs_z","grappa_lambda"}
-    expected=names if doc["schema"]==5 else names-parallel_fields if doc["schema"]==4 else names-parallel_fields-family_fields if doc["schema"]==3 else names-parallel_fields-family_fields-added
+    mp_fields={x for x in names if x.startswith("mp_")}
+    if doc["schema"]<6:names-=mp_fields
+    expected=names if doc["schema"]>=5 else names-parallel_fields if doc["schema"]==4 else names-parallel_fields-family_fields if doc["schema"]==3 else names-parallel_fields-family_fields-added
     if set(data)!=expected:
         raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
@@ -171,9 +179,12 @@ def validate_parameters(p):
         raise ValueError("Invalid preparation, spoiling or phase ordering.")
     if p.rf_shape not in ("Auto","Rectangular","Hamming sinc","Hann sinc","Gaussian") or not 1<=p.rf_tbw<=12:
         raise ValueError("Invalid RF shape or nominal time-bandwidth product.")
-    if p.family not in ("GRE","Spin Echo","EPI") or not 0<p.refocus_deg<=180 or p.refocus_ms<=0 or p.epi_spacing_ms<=0:
+    if p.family not in ("GRE","Spin Echo","EPI","MP2RAGE") or not 0<p.refocus_deg<=180 or p.refocus_ms<=0 or p.epi_spacing_ms<=0:
         raise ValueError("Invalid acquisition family or refocusing/EPI settings.")
-    if p.family!="GRE" and len(p.te_ms)!=1:raise ValueError("Spin Echo and EPI require one nominal TE.")
+    if p.family=="MP2RAGE":
+        if p.is_2d or p.parallel_mode!="Off" or p.phase_order!="Linear" or p.readout!="Monopolar":raise ValueError("MP2RAGE currently requires fully sampled 3D linear partition encoding.")
+        if not all(math.isfinite(x) for x in (p.mp_cycle_ms,p.mp_ti1_ms,p.mp_ti2_ms,p.mp_flip2_deg,p.mp_inversion_efficiency,p.mp_inversion_ms)) or not 0<p.mp_ti1_ms<p.mp_ti2_ms<p.mp_cycle_ms or not 0<p.mp_flip2_deg<=90 or not 0<p.mp_inversion_efficiency<=1 or p.mp_inversion_ms<=0:raise ValueError("Invalid MP2RAGE parameters.")
+    if p.family!="GRE" and len(p.te_ms)!=1:raise ValueError("Spin Echo, EPI and MP2RAGE require one nominal GRE/readout TE.")
     if p.family=="EPI" and not p.is_2d:raise ValueError("Single-shot EPI currently requires Nz=1.")
     if p.readout not in ("Bipolar","Monopolar"):
         raise ValueError("Unsupported readout polarity.")
@@ -218,6 +229,9 @@ def trapezoid(moment, gmax, slew):
 
 
 def timing(p,h,ky_index=None,kz_index=None):
+    if p.family=="MP2RAGE":
+        from .mp2rage import mp_timing
+        return mp_timing(p,h)
     if p.family!="GRE":
         from .sequence_events import compile_sequence
         return compile_sequence(p,h,ky_index,kz_index)

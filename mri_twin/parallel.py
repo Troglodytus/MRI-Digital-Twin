@@ -42,10 +42,10 @@ def validate_parallel(p):
 def acquisition_stats(p):
     acquired,_,acs=sampling(p)
     lines=int(acquired.sum()); full=acquired.size
-    shots=1 if p.family=="EPI" else lines
+    shots=1 if p.family=="EPI" else p.matrix[1] if p.family=="MP2RAGE" else lines
     return dict(acquired_lines=lines,total_lines=full,acs_lines=int(acs.sum()),
         effective_acceleration=full/lines,shots_per_average=shots,
-        nominal_scan_time_s=(shots*p.averages+p.dummy_scans)*p.tr_ms*.001)
+        nominal_scan_time_s=(shots*p.averages+p.dummy_scans)*(p.mp_cycle_ms if p.family=="MP2RAGE" else p.tr_ms)*.001)
 
 
 def ordered_lines(p):

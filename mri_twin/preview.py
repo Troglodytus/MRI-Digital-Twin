@@ -49,7 +49,7 @@ def grid_axes(p):
 
 def resource_estimate(p,s,h=None):
     n=int(np.prod(p.matrix,dtype=np.int64))
-    e=len(p.te_ms); c=s.receive.channels
+    e=2 if p.family=="MP2RAGE" else len(p.te_ms); c=s.receive.channels
     # Raw, sensitivities, combined complex, magnitude, phase and tissue labels.
     disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(12 if getattr(s.phantom,"heterogeneous",False) else 4 if s.phantom.kind=="pd_volume" else 0))
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
@@ -61,6 +61,8 @@ def resource_estimate(p,s,h=None):
         spins=estimate_work(p,h,s)["spin_upper"]
         fine=n*h.supersampling**(2 if p.is_2d else 3)
         ram+=spins*(160+24*e)+fine*48
+    if p.family=="MP2RAGE":
+        disk+=4*n;ram+=(h.bloch_chunk_spins if h else 16384)*p.matrix[2]*32+n*8
     if getattr(s.phantom,"quantitative",False):disk+=12*n;ram+=24*n
     if p.parallel_mode!="Off":
         disk+=8*n*e*c
@@ -91,8 +93,9 @@ def coverage_warning(p,s,h=None):
 
 def validate_preview(p,h,s):
     t=timing(p,h)
+    if p.family=="MP2RAGE" and (h.simulation_engine!="Bloch" or h.bloch_encoding!="Steady-state FFT"):raise ValueError("MP2RAGE requires Bloch / Steady-state FFT.")
     if getattr(s.phantom,"quantitative",False) and h.simulation_engine!="Bloch":raise ValueError("Quantitative relaxation maps require Bloch mode.")
-    if p.family!="GRE" and h.simulation_engine!="Bloch":raise ValueError("Spin Echo and EPI require the Bloch engine.")
+    if p.family!="GRE" and h.simulation_engine!="Bloch":raise ValueError("Spin Echo, EPI and MP2RAGE require the Bloch engine.")
     if p.parallel_mode!="Off" and h.kspace_fraction_pct!=100:raise ValueError("Parallel imaging requires 100% k-space support; truncation is a separate experiment.")
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
@@ -260,7 +263,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
     t=validate_preview(p,h,s)
     transform,backend=fft_engine(h.fft_backend)
     axes=grid_axes(p)
-    shape=tuple(p.matrix); nc=s.receive.channels; ne=len(p.te_ms)
+    shape=tuple(p.matrix); nc=s.receive.channels; ne=2 if p.family=="MP2RAGE" else len(p.te_ms)
     tissues=tissue_parameters(s,h)
     fit,shim_stats=shim_fit(p,h,s.phantom)
     out=Acquisition()
@@ -325,6 +328,8 @@ def acquire(p,h,s=None,progress=lambda x:None):
             polarity=-1 if p.readout=="Bipolar" and e%2 else 1
             adc_times[e]=te*1e-3+polarity*(np.arange(shape[0])-shape[0]//2)*t["dwell_s"]
             polarity_list.append(polarity)
+        if p.family=="MP2RAGE":
+            adc_times[1]=adc_times[0];polarity_list=[1,1]
         if p.family=="EPI":
             # Primary echo axis is one image. Preserve the actual time and polarity of every ky line separately.
             line_times=np.empty((shape[1],shape[0]),np.float64)
@@ -354,7 +359,10 @@ def acquire(p,h,s=None,progress=lambda x:None):
         constant_b1=h.b1_x_pct==0
         bloch_meta=None
         if h.simulation_engine=="Bloch":
-            if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+            if p.family=="MP2RAGE":
+                from .mp2rage import encode_mp2rage
+                bloch_meta=encode_mp2rage(raw,p,h,s,tissues,fit,scale,progress)
+            elif h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
                 bloch_meta=encode_steady(raw,p,h,s,tissues,fit,scale,progress)
             else:bloch_meta=direct_encode(raw,p,h,s,tissues,fit,scale,progress)
             backend=bloch_meta["backend"]
@@ -423,10 +431,14 @@ def acquire(p,h,s=None,progress=lambda x:None):
             np.divide(combined[e],denom,out=combined[e],where=denom>1e-12)
             combined[e][denom<=1e-12]=0
             mag[e]=np.abs(combined[e]); phase[e]=np.angle(combined[e])
+        if p.family=="MP2RAGE":
+            from .mp2rage import uniform_image
+            out.allocate("mp2rage_uni",shape,np.float32)[:]=uniform_image(combined[0],combined[1])
+            out["image_labels"]=np.array(["INV1","INV2"])
         affine=np.eye(4); affine[:3,:3]=np.diag(p.voxel_mm)
         affine[:3,3]=[axis[0] for axis in axes]
         out.update(adc_time_from_rf_center_s=adc_times,readout_polarity=np.asarray(polarity_list),
-            receive_scale_t_per_a=np.array(scale),affine_mm=affine,te_ms=np.asarray(p.te_ms),
+            receive_scale_t_per_a=np.array(scale),affine_mm=affine,te_ms=np.repeat(p.te_ms,2) if p.family=="MP2RAGE" else np.asarray(p.te_ms),
             metadata=np.array(json.dumps({"protocol":asdict(p),"hardware":asdict(h),
             "phantom":s.phantom.metadata() if s.phantom.kind=="pd_volume" else asdict(s.phantom),
             "coverage_warning":t["coverage_warning"],"tissues":tissues,"shim":shim_stats,"fft_backend":backend,

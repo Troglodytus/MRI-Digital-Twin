@@ -107,8 +107,8 @@ class PDVolume:
         import nibabel as nib
         from nibabel.processing import resample_from_to
         from .importers import _retry_quaternion
-        if {s["parameter"] for s in sources} not in ({"T1","T2star"},{"T1","T2","T2star"}):
-            raise ValueError("Supply T1/R1 and T2*/R2*, optionally T2/R2.")
+        if {s["parameter"] for s in sources} not in ({"T1","T2star"},{"T1","T2","T2star"},{"T1","T2"}):
+            raise ValueError("Supply T1/R1 and at least one of T2/R2 or T2*/R2*.")
         if len({s["parameter"] for s in sources})!=len(sources):raise ValueError("Duplicate relaxation map.")
         affine=np.eye(4);affine[:3,:3]=self.direction@np.diag(self.spacing_mm)
         affine[:3,3]=np.asarray(self.origin_mm)-np.asarray(model.translation_mm)
@@ -140,6 +140,10 @@ class PDVolume:
             return a,good
         for spec in sources:
             a,good=read(spec);arrays[spec["parameter"]]=a;valid&=good
+        if "T2star" not in arrays:
+            # Explicit phenomenological extra decay, calibrated to proxy reference rates.
+            extra=max(0.,1/self.t2star_s-1/self.t2_s)
+            arrays["T2star"]=np.divide(arrays["T2"],1+extra*arrays["T2"])
         if "T2" in arrays:valid&=arrays["T2"]>=arrays["T2star"]
         else:arrays["T2"]=np.maximum(self.t2_s,arrays["T2star"])
         if not valid.any():raise ValueError("No valid overlapping PD and relaxation values; check registration and units.")
@@ -174,6 +178,7 @@ class PDVolume:
             normalization=("tissue probability weighted representative PD; source intensity for planning only" if self.heterogeneous else "nonnegative image intensity / global maximum; relative PD proxy only"),
             tissue_probability_files=[Path(x).name for x in self.fraction_paths],heterogeneous=self.heterogeneous,
             quantitative_relaxation=self.quantitative,relaxation_sources=[dict(s,path=Path(s["path"]).name) for s in self.relaxation_sources],
+            t2star_assumption="R2star = R2 + uniform proxy R2prime" if self.quantitative and not any(s["parameter"]=="T2star" for s in self.relaxation_sources) else None,
             valid_pd_fraction=self.valid_pd_fraction,map_reference_b0_t=self.map_reference_b0_t,t2_assumption="max(uniform T2, measured T2*)" if self.quantitative and not any(s["parameter"]=="T2" for s in self.relaxation_sources) else None,
             t1_s=self.t1_s,t2_s=self.t2_s,t2star_s=self.t2star_s,
             origin_mm=self.origin_mm,spacing_mm=self.spacing_mm,direction=self.direction.tolist(),

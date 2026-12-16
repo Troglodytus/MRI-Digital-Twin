@@ -2,7 +2,7 @@
 from dataclasses import replace
 from .protocol import Protocol,timing
 
-PRESET_NAMES=("ME-GRE","SWI","QSM","T1 GRE","T2* GRE","T1 Spin Echo","T2 Spin Echo","PD Spin Echo","Spin Echo","EPI")
+PRESET_NAMES=("ME-GRE","SWI","QSM","T1 GRE","T2* GRE","T1 Spin Echo","T2 Spin Echo","PD Spin Echo","Spin Echo","EPI","MP2RAGE")
 
 
 def field_key(b0):return min((1.5,3.,7.),key=lambda x:abs(x-b0))
@@ -18,11 +18,13 @@ def relaxation_defaults(b0):
 def protocol_preset(name,b0):
     f=field_key(b0); i=(1.5,3.,7.).index(f)
     base=Protocol(name=f"{name} {f:g}T")
+    if name=="MP2RAGE":
+        return replace(base,family="MP2RAGE",tr_ms=7.,te_ms=(3.,),flip_deg=(5.,4.,7.)[i],mp_flip2_deg=(5.,5.,6.)[i],mp_cycle_ms=(4500.,5000.,6000.)[i],mp_ti1_ms=(650.,700.,1000.)[i],mp_ti2_ms=(2200.,2500.,3200.)[i],rf_ms=.8,bandwidth_hz_px=800.,dummy_scans=2,readout="Monopolar",spoiling="Ideal transverse reset")
     if name=="ME-GRE":
         return replace(base,tr_ms=(36.,24.,20.)[i],te_ms=((12.,20.,28.),(10.,14.,18.),(5.,10.,15.))[i],
             flip_deg=(18.,15.,10.)[i])
     if name=="SWI":
-        return replace(base,tr_ms=(50.,28.,28.)[i],te_ms=((40.,),(20.,),(15.,))[i],flip_deg=(20.,15.,12.)[i],readout="Monopolar")
+        return replace(base,tr_ms=(50.,28.,28.)[i],te_ms=((8.,16.,24.,32.,40.),(5.,10.,15.,20.),(4.,8.,12.,16.))[i],flip_deg=(20.,15.,12.)[i],readout="Monopolar")
     if name=="QSM":
         return replace(base,tr_ms=(66.,50.,36.)[i],te_ms=((6.,14.,22.,30.,38.,46.,54.),(5.,12.,19.,26.,33.,40.),(4.,10.,16.,22.,28.))[i],
             flip_deg=(18.,12.,8.)[i],readout="Monopolar",bandwidth_hz_px=800.)
@@ -49,7 +51,7 @@ def adapt_protocol(p,h,name,keep_geometry=True):
     Hardware and SAR calibration are separate from contrast defaults.
     """
     q=protocol_preset(name,h.b0_t)
-    if keep_geometry and (q.family!="EPI" or p.is_2d):
+    if keep_geometry and (q.family!="EPI" or p.is_2d) and (q.family!="MP2RAGE" or not p.is_2d):
         q=replace(q,matrix=p.matrix,fov_mm=p.fov_mm,center_mm=p.center_mm,averages=p.averages)
     # Derive a physically feasible RF duration from actual limits, not B0 alone.
     from .protocol import rf_estimate

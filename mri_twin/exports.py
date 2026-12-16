@@ -5,6 +5,10 @@ import numpy as np
 from scipy.fft import fftn, ifftn, fftshift, ifftshift
 
 PRODUCTS={
+    "clearswi":"CLEAR-SWI image (NPY)",
+    "qsm_ppm":"QSM susceptibility (ppm, NPY)",
+    "mp2rage_uni":"MP2RAGE signed UNI (NPY)",
+    "nifti_mp2rage_uni":"MP2RAGE signed UNI (NIfTI)",
     "kspace":"Acquired complex k-space (missing samples zero)",
     "reconstructed_kspace":"GRAPPA-filled k-space (all echoes and coils)",
     "acs_mask":"Acquired ACS calibration mask",
@@ -57,6 +61,7 @@ def export_selected(folder,result,keys):
     for k in keys:
         if k in result:
             np.save(folder/(k+".npy"),result[k],allow_pickle=False)
+        elif k=="nifti_mp2rage_uni":nifti(k,result["mp2rage_uni"])
         elif k=="coil_images":
             raw=result.get("reconstructed_kspace",result["kspace"])
             shape=raw.shape[2:]
@@ -86,7 +91,7 @@ def export_selected(folder,result,keys):
             if k=="echo_coherent_mean":
                 np.save(folder/"echo_coherent_mean_magnitude.npy",np.abs(acc),allow_pickle=False)
                 np.save(folder/"echo_coherent_mean_phase_rad.npy",np.angle(acc),allow_pickle=False)
-    for k in ("epi_adc_times_s","epi_line_polarity"):
+    for k in ("epi_adc_times_s","epi_line_polarity","image_labels"):
         if k in result:np.save(folder/(k+".npy"),result[k],allow_pickle=False)
     for k in ("affine_mm","te_ms","adc_time_from_rf_center_s","readout_polarity","receive_scale_t_per_a"):
         np.save(folder/(k+".npy"),result[k],allow_pickle=False)

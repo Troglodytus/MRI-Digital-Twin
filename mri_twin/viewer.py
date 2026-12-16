@@ -26,6 +26,7 @@ from .session import write_session, read_session
 from .pulseq_adapter import read_pulseq, compile_blocks, simulate_pulseq
 from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
+from .prescan import adjust,measure,readiness
 from .view_navigation import PLANES, move_crosshair, step_slice, is_drag
 
 
@@ -146,16 +147,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.brain_actors=[]; self._calibration_identity=None
         self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
+        self.prescan_signature=None; self.prescan_iterations=0
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
         self.result_mode="overview"; self._result_press=None; self._result_layout=None; self._result_artists=[]; self.kspace_z=0
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.9")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.10")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.main_split=splitter(QtCore.Qt.Orientation.Horizontal); row.addWidget(self.main_split)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setMinimumWidth(155); self.main_split.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.9"))
+        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.10"))
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
         button(g,"Load phantom / 3D volume…",self._import_phantom)
@@ -188,6 +190,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_time_sidebar=QtWidgets.QLabel("Estimated scanner time: —"); self.scan_time_sidebar.setWordWrap(True); g.addWidget(self.scan_time_sidebar)
         self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
         self.export_button=button(g,"Export selected data…",self._export); self.export_button.setEnabled(False)
+        self.process_button=button(g,"CLEAR-SWI / QSMxT…",self._process_gre);self.process_button.setEnabled(False)
         side.addWidget(group)
         self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
         side.addStretch()
@@ -283,7 +286,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.preset_select=QtWidgets.QComboBox(); self.preset_select.addItems(list(PRESET_NAMES)); sf.addRow("Protocol library",self.preset_select)
         preset_row=QtWidgets.QHBoxLayout(); button(preset_row,"Apply preset",self._apply_selected_preset); sf.addRow(preset_row)
         self._add(sf,self.pwidgets,"name","Protocol name",QtWidgets.QLineEdit())
-        family=QtWidgets.QComboBox(); family.addItems(["GRE","Spin Echo","EPI"])
+        family=QtWidgets.QComboBox(); family.addItems(["GRE","Spin Echo","EPI","MP2RAGE"])
         self._add(sf,self.pwidgets,"family","Acquisition family",family)
         self._add(sf,self.pwidgets,"te_ms","Echo times (ms, comma-separated)",QtWidgets.QLineEdit())
         self._add(sf,self.pwidgets,"rf_ms","RF duration (ms)",spin(.02,20,1,.1,3))
@@ -303,6 +306,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(sf,self.pwidgets,"refocus_ms","Refocusing duration (ms; SE)",spin(.02,20,4,.1,3))
         self._add(sf,self.pwidgets,"refocus_phase_deg","Refocusing relative phase (°; SE)",spin(-360,360,90,5,2))
         self._add(sf,self.pwidgets,"epi_spacing_ms","EPI echo spacing (ms)",spin(.05,100,1.5,.1,3))
+        self._add(sf,self.pwidgets,"mp_cycle_ms","MP2RAGE inversion cycle TR (ms)",spin(100,30000,5000,100,2))
+        self._add(sf,self.pwidgets,"mp_ti1_ms","MP2RAGE TI1 (ms)",spin(1,30000,700,50,2))
+        self._add(sf,self.pwidgets,"mp_ti2_ms","MP2RAGE TI2 (ms)",spin(1,30000,2500,50,2))
+        self._add(sf,self.pwidgets,"mp_flip2_deg","MP2RAGE INV2 flip (°)",spin(.1,90,5,1,2))
+        self._add(sf,self.pwidgets,"mp_inversion_efficiency","MP2RAGE inversion efficiency",spin(.01,1,.96,.01,3))
+        self._add(sf,self.pwidgets,"mp_inversion_ms","MP2RAGE inversion duration (ms)",spin(.1,100,10,1,2))
         seq_right=QtWidgets.QWidget(); seq_layout=QtWidgets.QVBoxLayout(seq_right); seq_layout.setContentsMargins(0,0,0,0)
         self.sequence_detail_split=splitter(QtCore.Qt.Orientation.Vertical); seq_layout.addWidget(self.sequence_detail_split)
         self.seq_fig,self.seq_canvas=canvas(); self.sequence_detail_split.addWidget(self.seq_canvas)
@@ -358,6 +367,14 @@ class MainWindow(QtWidgets.QMainWindow):
                           ("shim_z_ppm","Manual shim Z"),("shim_z2_ppm","Manual shim Z2"),("shim_xy_ppm","Manual shim XY")]:
             self._add(adjustments,self.hwidgets,key,label+" (ppm)",spin(-20,20,0,.1,3))
         self.shim_info=QtWidgets.QLabel(); self.shim_info.setWordWrap(True); adjustments.addRow("Prescan field statistics",self.shim_info)
+        self.prescan_status=QtWidgets.QLabel("Prescan not performed");self.prescan_status.setWordWrap(True);adjustments.addRow(self.prescan_status)
+        self.prescan_order=QtWidgets.QComboBox();self.prescan_order.addItems(["First order","Second order"]);self.prescan_order.setCurrentIndex(1);adjustments.addRow("Prescan shim order",self.prescan_order)
+        self.prescan_gain=spin(.05,1,.65,.05,2);adjustments.addRow("Adjustment gain",self.prescan_gain)
+        self.prescan_std=spin(.1,1000,10,1,2);adjustments.addRow("Target B0 std (Hz)",self.prescan_std)
+        self.prescan_freq=spin(.1,100,2,.5,2);adjustments.addRow("Target frequency error (Hz)",self.prescan_freq)
+        self.prescan_tx=spin(.001,1,.03,.01,3);adjustments.addRow("Target relative B1+ mean error",self.prescan_tx)
+        for name,fn in (("Load mild field imperfections",self._prescan_example),("Measure field",self._prescan_measure),("Run adjustment iteration",self._prescan_step),("Reset shim / frequency",self._prescan_reset)):
+            b=QtWidgets.QPushButton(name);b.clicked.connect(fn);adjustments.addRow(b)
         self._add(adjustments,self.hwidgets,"b1_scale","Mean B1+ / nominal",spin(.05,3,1,.05,3))
         self._add(adjustments,self.hwidgets,"b1_x_pct","B1+ X gradient (% at 80 mm)",spin(-100,100,0,5,1))
         adjustments.addRow(QtWidgets.QLabel("Ideal harmonic shim channels; no actual coil-current limits. Fields referenced to scanner isocentre."))
@@ -462,6 +479,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.current_preset=name
             if q.family!="GRE":
                 self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+                if q.family=="MP2RAGE":self.hwidgets["bloch_encoding"].setCurrentText("Steady-state FFT")
                 if q.family=="Spin Echo":self.hwidgets["bloch_decay"].setCurrentText("Intrinsic T2")
                 else:self.hwidgets["bloch_decay"].setCurrentText("Effective T2*")
             elif q.family=="GRE":self.hwidgets["bloch_decay"].setCurrentText("Effective T2*")
@@ -476,7 +494,8 @@ class MainWindow(QtWidgets.QMainWindow):
         name=self.current_preset
         if p.family=="Spin Echo" and "Spin Echo" not in name:name="Spin Echo"
         elif p.family=="EPI":name="EPI"
-        elif p.family=="GRE" and ("Spin Echo" in name or name=="EPI"):name="ME-GRE"
+        elif p.family=="MP2RAGE":name="MP2RAGE"
+        elif p.family=="GRE" and ("Spin Echo" in name or name in ("EPI","MP2RAGE")):name="ME-GRE"
         self.current_preset=name
         q=adapt_protocol(p,h,name,keep_geometry=True)
         self._busy=True
@@ -515,7 +534,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.parallel_info.setText(f"{stats['acquired_lines']:,}/{stats['total_lines']:,} lines · ACS {stats['acs_lines']:,} · effective R {stats['effective_acceleration']:.2f}")
             mode="2D" if p.is_2d else "3D"
             self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{p.name} · {mode} {p.family}\n{h.simulation_engine} · {len(p.te_ms)} image echo(es)")
-            self.contrast_note.setText("Single-shot GRE-EPI; TE at central ky; line times vary; phase-order setting ignored." if p.family=="EPI" else "Finite excitation/refocusing; use intrinsic T2 or sampled isochromats." if p.family=="Spin Echo" else "Gradient echo; SWI/QSM presets acquire complex source images, not final SWI/QSM maps.")
+            self.contrast_note.setText("MP2RAGE: two partition-encoded GRE trains per inversion; UNI from complex INV1/INV2." if p.family=="MP2RAGE" else "Single-shot GRE-EPI; TE at central ky; line times vary; phase-order setting ignored." if p.family=="EPI" else "Finite excitation/refocusing; use intrinsic T2 or sampled isochromats." if p.family=="Spin Echo" else "Gradient echo; SWI/QSM presets acquire complex source images, not final SWI/QSM maps.")
             self.acquisition_mode.setText("2D single-shot EPI · bipolar readouts" if p.family=="EPI" else ("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition"))
             profile="finite RF Bloch profile" if h.simulation_engine=="Bloch" else "ideal top-hat excitation"
             self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · {profile}" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
@@ -525,11 +544,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.shim_info.setText(f"B0 std: {stats['pre_std_hz']:.3f} → {stats['post_std_hz']:.3f} Hz | RMS: {stats['pre_rms_hz']:.3f} → {stats['post_rms_hz']:.3f} Hz | ROI {stats['roi_samples']} samples")
                 except ValueError as exc:self.shim_info.setText(str(exc))
             else:self.shim_info.setText("Quantitative phantom required.")
+            if self.prescan_signature is not None and self.prescan_signature!=self._prescan_key(p,h):
+                self.prescan_status.setText("Prescan stale — geometry or field changed.");self.prescan_status.setStyleSheet("color:#ffc57a")
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
             if h.simulation_engine=="Bloch":
                 work=estimate_work(p,h,self.scanner)
-                self.scan_time.setText(estimate+" · includes dummy TRs; excludes prescan")
-                self.work_info.setText((f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
+                self.scan_time.setText(estimate+(" · inversion cycles; excludes prescan" if p.family=="MP2RAGE" else " · includes dummy TRs; excludes prescan"))
+                self.work_info.setText((f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo","MP2RAGE") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
             else:
                 self.scan_time.setText(estimate+" · nominal scanner time; analytical model assumes steady state")
                 self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
@@ -537,10 +558,11 @@ class MainWindow(QtWidgets.QMainWindow):
             disk,ram=resource_estimate(p,self.scanner,h)
             self.resources.setText(f"Temporary disk: {disk/2**30:.2f} GiB · estimated working RAM: {ram/2**30:.2f} GiB (excluding GUI/OS)")
             r=t["rf"]
-            sar="Unavailable (no absorption calibration)" if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
+            sar=("Unavailable (inversion RF energy not modeled)" if p.family=="MP2RAGE" else "Unavailable (no absorption calibration)") if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
             self.sar_info.setText(f"Peak B1: {r['b1_ut']:.3f} µT   |   B1+rms: {r['b1_rms_ut']:.3f} µT\nRF duty: {100*r['duty']:.2f}%\nAverage SAR: {sar}")
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
             warning=coverage_warning(p,self.scanner,h) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
+            if p.family=="MP2RAGE":warning+=("\n" if warning else "")+"MP2RAGE: ideal inversion, periodic cycle and perfect transverse reset. Timeline displays a representative GRE kernel, not the complete inversion cycle."
             if h.simulation_engine=="Bloch" and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
                 warning+=("\n" if warning else "")+"FFT Bloch assumes periodic steady state and complete transverse reset; ignores dummy scans and imperfect spoiling."
             if p.family=="Spin Echo" and h.bloch_decay=="Effective T2*":
@@ -752,10 +774,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._error("Quantitative maps","First load a registered PD or M0 NIfTI.");return
         d=QtWidgets.QDialog(self);d.setWindowTitle("Registered quantitative relaxation maps")
         layout=QtWidgets.QFormLayout(d)
-        note=QtWidgets.QLabel("Use quantitative PD/M0 as the source image, not T1w/T2w. Maps must be registered to it. T1 and T2* required; T2 optional. Missing T2 uses max(uniform T2, T2*) as an explicit assumption. Invalid or inconsistent map voxels are excluded.")
+        note=QtWidgets.QLabel("Use quantitative PD/M0 as the source image, not T1w/T2w. Maps must be registered to it. T1 and either T2 or T2* required. Missing T2* uses R2 plus a uniform reference R2prime; missing T2 uses max(uniform T2, T2*). Invalid or inconsistent map voxels are excluded.")
         note.setWordWrap(True);layout.addRow(note)
         entries=[]
-        for key,label in (("T1","T1 / R1"),("T2","T2 / R2 (optional)"),("T2star","T2* / R2*")):
+        for key,label in (("T1","T1 / R1"),("T2","T2 / R2 (optional)"),("T2star","T2* / R2* (optional)")):
             row=QtWidgets.QHBoxLayout(); field=QtWidgets.QLineEdit(); row.addWidget(field)
             pick=QtWidgets.QPushButton("Browse…");row.addWidget(pick)
             def choose(checked=False,w=field):
@@ -1008,11 +1030,64 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pulseq_state=d.state()
         except Exception as exc:self._error("Pulseq workbench",exc)
 
+    def _prescan_key(self,p,h):
+        return (id(self.scanner.phantom),p.fov_mm,p.center_mm,p.matrix,h.b0_t,h.nucleus,h.carrier_offset_hz,h.uniform_b0_offset_hz,h.shim_mode,
+            tuple(getattr(h,k) for k in ("b0_x_ppm","b0_y_ppm","b0_z_ppm","b0_z2_ppm","b0_xy_ppm","b0_local_ppm","shim_zero_ppm","shim_x_ppm","shim_y_ppm","shim_z_ppm","shim_z2_ppm","shim_xy_ppm","b1_scale","b1_x_pct")))
+
+    def _prescan_write(self,values):
+        self._busy=True
+        try:
+            for k,val in values.items():
+                w=self.hwidgets[k]
+                if isinstance(w,QtWidgets.QComboBox):w.setCurrentText(val)
+                else:w.setValue(val)
+        finally:self._busy=False
+        self._settings_changed()
+
+    def _prescan_example(self):
+        self._prescan_write(dict(uniform_b0_offset_hz=18.,b0_x_ppm=.12,b0_y_ppm=-.09,b0_z_ppm=.08,b0_z2_ppm=.035,b0_xy_ppm=.025,b0_local_ppm=.025,b1_scale=.93,b1_x_pct=5.,shim_mode="Off"))
+        self._prescan_reset()
+
+    def _prescan_reset(self,checked=False):
+        self.prescan_signature=None;self.prescan_iterations=0
+        self._prescan_write(dict(shim_mode="Off",carrier_offset_hz=0.,shim_zero_ppm=0.,shim_x_ppm=0.,shim_y_ppm=0.,shim_z_ppm=0.,shim_z2_ppm=0.,shim_xy_ppm=0.))
+        self.prescan_status.setText("Prescan reset — measure or adjust.");self.prescan_status.setStyleSheet("")
+
+    def _prescan_measure(self):
+        try:
+            p,h=self._protocol(),self._hardware()
+            if self.imported is not None and self.scanner.phantom.kind!="pd_volume":raise ValueError("A scannable phantom is required.")
+            stats=measure(p,h,self.scanner.phantom)
+            ready=readiness(stats,self.prescan_std.value(),self.prescan_freq.value(),self.prescan_tx.value())
+            self.prescan_signature=self._prescan_key(p,h)
+            self.prescan_status.setText(f"Iteration {self.prescan_iterations} | frequency {stats['mean_hz']:+.2f} Hz {'OK' if ready[0] else 'ADJUST'} | B0 std {stats['std_hz']:.2f} Hz {'OK' if ready[1] else 'ADJUST'} | B1+ mean {stats['b1_mean']:.3f} {'OK' if ready[2] else 'ADJUST'} | "+("READY" if all(ready) else "NOT READY"))
+            self.prescan_status.setStyleSheet("color:#72dba9" if all(ready) else "color:#ffc57a")
+        except Exception as exc:self._error("Prescan",exc)
+
+    def _prescan_step(self):
+        try:
+            p,h=self._protocol(),self._hardware()
+            if self.imported is not None and self.scanner.phantom.kind!="pd_volume":raise ValueError("A scannable phantom is required.")
+            values=adjust(p,h,self.scanner.phantom,self.prescan_order.currentText(),self.prescan_gain.value())
+            self._prescan_write(values);self.prescan_iterations+=1;self._prescan_measure()
+        except Exception as exc:self._error("Prescan",exc)
+
+    def _process_gre(self):
+        if self.result is None or self.worker is not None or self.export_worker is not None:return
+        from .postprocess import ProcessingDialog
+        d=ProcessingDialog(self.result,self);d.exec()
+        for title,key in (("CLEAR-SWI","clearswi"),("QSM (ppm)","qsm_ppm")):
+            if key in self.result and self.result_map.findText(title)<0:self.result_map.addItem(title)
+        self._draw_result()
+
     def _scan(self):
         if self.worker is not None or self.export_worker is not None:return
         try:
             if self.imported is not None and self.scanner.phantom.kind!="pd_volume":raise ValueError("Planning-only model. Reload a NIfTI and choose relative PD proxy, or load a built-in quantitative phantom.")
             p,h=self._protocol(),self._hardware(); t=validate_preview(p,h,self.scanner)
+            if self.prescan_signature is not None and self.prescan_signature!=self._prescan_key(p,h):
+                answer=QtWidgets.QMessageBox.question(self,"Prescan changed","FOV or field settings changed since prescan. Scan with current settings anyway?")
+                if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
             if t["coverage_warning"]:
                 answer=QtWidgets.QMessageBox.warning(self,"FOV coverage",t["coverage_warning"]+"\n\nProceed with scan?",QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.Yes)
                 if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
@@ -1052,7 +1127,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pd_index=self.result_map.findText(pd_label)
             if "relative_pd_map" in result and pd_index<0:self.result_map.addItem(pd_label)
             elif "relative_pd_map" not in result and pd_index>=0:self.result_map.removeItem(pd_index)
-            for title,key in (("T1 (ms)","t1_map_s"),("T2 (ms)","t2_map_s"),("T2* (ms)","t2star_map_s"),("ACS mask","acs_mask")):
+            for title,key in (("T1 (ms)","t1_map_s"),("T2 (ms)","t2_map_s"),("T2* (ms)","t2star_map_s"),("ACS mask","acs_mask"),("MP2RAGE UNI","mp2rage_uni"),("CLEAR-SWI","clearswi"),("QSM (ppm)","qsm_ppm")):
                 ix=self.result_map.findText(title)
                 if key in result and ix<0:self.result_map.addItem(title)
                 elif key not in result and ix>=0:self.result_map.removeItem(ix)
@@ -1067,12 +1142,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     if mask.any():peak=max(peak,float(result["magnitude"][e,:,:,z][mask].max()))
             self.shared_peak=max(peak,1e-12)
             self.echo.clear()
-            for te in result["te_ms"]:self.echo.addItem(f"TE {te:g} ms")
+            for i,te in enumerate(result["te_ms"]):self.echo.addItem(str(result["image_labels"][i]) if "image_labels" in result else f"TE {te:g} ms")
             self._sync_slice()
             self.result_coil.setRange(1,result["kspace"].shape[1])
             self.mag_window.setValue(100)
         finally:self._result_updating=False
         self.export_button.setEnabled(True); self.progress.setValue(100)
+        self.process_button.setEnabled(json.loads(str(result["metadata"]))["protocol"]["family"]=="GRE" and len(result["te_ms"])>1)
         meta=json.loads(str(result["metadata"])); stats=meta["shim"]
         self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else "") + ("\nReadout interpolation bound is large; increase max readout nodes or use Direct." if (meta.get("bloch") or {}).get("readout_interpolation_bound",0)>.02 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
@@ -1173,7 +1249,13 @@ class MainWindow(QtWidgets.QMainWindow):
             data=np.log1p(np.abs(raw[:,:,self.kspace_z])).T
             return data,f"{'GRAPPA-filled' if filled else 'Acquired'} log k-space · Rx {c+1} · kz {self.kspace_z}","gray",0,max(float(data.max()),1e-12),"",None
         map_name=self.result_map.currentText(); sens=r["receive_sensitivity"][c]
-        if map_name=="Rx magnitude":
+        if map_name=="CLEAR-SWI":
+            data=cut(r["clearswi"]);title=map_name;cmap="gray";lo=0;hi=max(float(data.max()),1e-12);unit=" a.u."
+        elif map_name=="QSM (ppm)":
+            data=cut(r["qsm_ppm"]);title=map_name;cmap="coolwarm";hi=max(float(np.abs(data).max()),1e-6);lo=-hi;unit=" ppm"
+        elif map_name=="MP2RAGE UNI":
+            data=cut(r["mp2rage_uni"]);title="MP2RAGE signed UNI";cmap="gray";lo=-.5;hi=.5;unit=""
+        elif map_name=="Rx magnitude":
             data=np.abs(cut(sens));title=f"Rx {c+1} sensitivity";cmap="viridis";lo=0;hi=max(1.,float(data.max()));unit=""
         elif map_name=="Rx phase":
             data=np.angle(cut(sens));title=f"Rx {c+1} phase (rad)";cmap="twilight";lo=-np.pi;hi=np.pi;unit=" rad"
@@ -1263,7 +1345,8 @@ class MainWindow(QtWidgets.QMainWindow):
         checks={}
         container=QtWidgets.QWidget(); l=QtWidgets.QVBoxLayout(container)
         for key,label in PRODUCTS.items():
-            if key in ("relative_pd_map","reconstructed_kspace","acs_mask","t1_map_s","t2_map_s","t2star_map_s") and key not in self.result:continue
+            if key in ("relative_pd_map","reconstructed_kspace","acs_mask","t1_map_s","t2_map_s","t2star_map_s","mp2rage_uni","clearswi","qsm_ppm") and key not in self.result:continue
+            if key=="nifti_mp2rage_uni" and "mp2rage_uni" not in self.result:continue
             w=QtWidgets.QCheckBox(label); w.setChecked(key in ("kspace","receive_sensitivity","nifti_magnitude","nifti_phase"))
             checks[key]=w; l.addWidget(w)
         l.addStretch(); layout.addWidget(scroll(container))
