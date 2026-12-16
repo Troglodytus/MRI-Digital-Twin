@@ -34,7 +34,7 @@ def test_interpolation_nodes_and_bound():
     assert nodes[0]==0 and nodes[-1]==127
     for rate in rates:
         exact=np.exp(rate*times)
-        approx=np.interp(times,times[nodes],exact)
+        approx=np.interp(times,times[nodes],exact[nodes])
         assert np.max(np.abs(exact-approx))/np.max(np.abs(exact))<=bound+1e-8
     assert readout_nodes(times,np.zeros(4),17)[0].size==1
 
