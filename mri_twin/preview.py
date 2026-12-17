@@ -62,7 +62,12 @@ def resource_estimate(p,s,h=None):
         fine=n*h.supersampling**(2 if p.is_2d else 3)
         ram+=spins*(160+24*e)+fine*48
     if p.family=="MP2RAGE":
-        disk+=4*n;ram+=(h.bloch_chunk_spins if h else 16384)*p.matrix[2]*32+n*8
+        disk+=4*n
+        if h is not None:
+            spins=estimate_work(p,h,s)["spin_upper"]
+            fine=n*h.supersampling**3
+            # Compact spin coefficients, concatenation, coil geometry and FFT workspaces.
+            ram+=spins*240+fine*48+n*64
     if getattr(s.phantom,"quantitative",False):disk+=12*n;ram+=24*n
     if p.parallel_mode!="Off":
         disk+=8*n*e*c

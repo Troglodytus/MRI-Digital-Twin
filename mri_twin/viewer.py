@@ -407,7 +407,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(compute,self.hwidgets,"bloch_support","Encoded spin support (Bloch)",support)
         self._add(compute,self.hwidgets,"bloch_chunk_spins","Spin batch size",integer(256,65536,16384))
         self.work_info=QtWidgets.QLabel(); self.work_info.setWordWrap(True); compute.addRow("Bloch workload",self.work_info)
-        hint=QtWidgets.QLabel("Steady-state FFT: finite RF Bloch with ideal transverse reset; no preparation transients or imperfect spoiling. GRE/SE only; EPI uses direct ADC. Direct retains actual TR history. CUDA optional."); hint.setWordWrap(True); compute.addRow(hint)
+        hint=QtWidgets.QLabel("Steady-state FFT: finite RF Bloch with ideal transverse reset; no preparation transients or imperfect spoiling. GRE/SE/MP2RAGE; EPI uses direct ADC. Direct retains actual TR history. CUDA optional."); hint.setWordWrap(True); compute.addRow(hint)
 
         sar=self._form_tab("RF / SAR")
         self._add(sar,self.hwidgets,"absorption_w_per_ut2","Absorbed RF calibration (W/µT²)",spin(0,100000,0,.1,5))
@@ -550,7 +550,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if h.simulation_engine=="Bloch":
                 work=estimate_work(p,h,self.scanner)
                 self.scan_time.setText(estimate+(" · inversion cycles; excludes prescan" if p.family=="MP2RAGE" else " · includes dummy TRs; excludes prescan"))
-                self.work_info.setText((f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo","MP2RAGE") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
+                self.work_info.setText((f"MP2RAGE · ≤ {work['spin_upper']:,} spins · bounded partition interpolation + 3D FFT; ideal inversion and spoiling." if p.family=="MP2RAGE" else f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo","MP2RAGE") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
             else:
                 self.scan_time.setText(estimate+" · nominal scanner time; analytical model assumes steady state")
                 self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
@@ -1150,7 +1150,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.export_button.setEnabled(True); self.progress.setValue(100)
         self.process_button.setEnabled(json.loads(str(result["metadata"]))["protocol"]["family"]=="GRE" and len(result["te_ms"])>1)
         meta=json.loads(str(result["metadata"])); stats=meta["shim"]
-        self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else "") + ("\nReadout interpolation bound is large; increase max readout nodes or use Direct." if (meta.get("bloch") or {}).get("readout_interpolation_bound",0)>.02 else ""))
+        self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else "") + ("\nReadout interpolation bound is large; increase max readout nodes (or use Direct for GRE/SE)." if (meta.get("bloch") or {}).get("readout_interpolation_bound",0)>.02 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
         if old is not None:old.close()
 
