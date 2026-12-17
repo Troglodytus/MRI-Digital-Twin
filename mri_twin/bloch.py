@@ -58,7 +58,7 @@ def to_host(x,xp):
     return x if xp is np else xp.asnumpy(x)
 
 
-def rf_operator(df,b1,t1,t2,p,h,t,xp=np):
+def rf_operator_reference(df,b1,t1,t2,p,h,t,xp=np):
     """Affine RF propagator for unit equilibrium magnetization.
 
     RF phase=0 uses effective rotating B along -y. The rotation angle vector
@@ -95,6 +95,29 @@ def rf_operator(df,b1,t1,t2,p,h,t,xp=np):
         a=d[:,:,None]*(rot@(d[:,:,None]*a))
         b=d*(rot@(d*b+recovery)[...,None])[...,0]+recovery
     return a,b,steps
+
+
+
+def rf_operator(df,b1,t1,t2,p,h,t,xp=np):
+    """Accelerated affine propagator, same midpoint Strang discretization.
+    
+    For a constant RF envelope every substep has identical affine coefficients.
+    Compose that step by binary powering instead of repeating it N times.
+    Shaped RF uses the reference integrator (or a fused CUDA kernel).
+    """
+    from .rf_accel import constant_operator, shaped_cuda_operator
+    duration=p.rf_ms*1e-3
+    steps=max(1,int(np.ceil(duration/(h.bloch_rf_step_us*1e-6))))
+    env=rf_envelope(p,(np.arange(steps)+.5)/steps-.5)
+    dt=duration/steps
+    amp=2*np.pi*h.gamma_hz_t*t["rf"]["b1_ut"]*1e-6*dt
+    if np.all(env==env[0]):
+        a,b=constant_operator(df,b1,t1,t2,dt,amp*float(env[0]),steps,xp)
+        return a,b,steps
+    if xp is not np:
+        result=shaped_cuda_operator(df,b1,t1,t2,dt,amp,env,xp)
+        if result is not None:return (*result,steps)
+    return rf_operator_reference(df,b1,t1,t2,p,h,t,xp)
 
 
 def apply_rf(mxy,mz,a,b,phase,xp=np):

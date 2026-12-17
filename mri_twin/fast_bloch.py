@@ -10,6 +10,7 @@ from scipy.fft import fftn
 from .bloch import (backend,to_host,rf_operator,apply_rf,gradient_integral,
                     spin_chunks,spin_chunk_size,sampling_axes)
 from .protocol import timing
+from .rf_accel import grouped_rf_operator
 
 
 def pulse_events(p,h,t):
@@ -35,9 +36,7 @@ def steady_state_spins(p,h,t,xyz,t1,t2,df,b1,xp=np):
         # Exact grouping (no quantization) greatly reduces RF work in homogeneous fields.
         ht1,ht2,hdf,hb1=input_host
         params=np.column_stack(((hdf+gamma*q["gradient"]*r_host[:,2]).astype(np.float32),hb1,ht1,ht2))
-        unique,inverse=np.unique(params,axis=0,return_inverse=True)
-        a,b,n=rf_operator(unique[:,0],unique[:,1],unique[:,2],unique[:,3],q["protocol"],h,{"rf":q["rf"]},xp)
-        ids=xp.asarray(inverse);a=a[ids];b=b[ids]
+        a,b,n=grouped_rf_operator(params,q["protocol"],h,{"rf":q["rf"]},xp)
         ops.append((factor(prior,q["start"]),a,b,q["phase"]))
         steps.append(n);prior=q["start"]+q["duration"]
     endxy,endz=factor(prior,tr)

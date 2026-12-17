@@ -8,6 +8,7 @@ from .protocol import gre_timing,rf_estimate
 from .bloch import backend,to_host,rf_operator,apply_rf,spin_chunks,spin_chunk_size,sampling_axes
 from .fast_bloch import lattice,readout_nodes
 import math
+from .rf_accel import grouped_rf_operator
 
 def mp_timing(p,h):
     from .protocol import validate_parameters
@@ -48,19 +49,17 @@ def cycle_coefficients(p,h,group,xp):
     a1,a2=t["mp_starts_s"]; length=t["mp_train_s"]
     ht1,ht2,hdf,hb1=[np.asarray(x,dtype=np.float32) for x in (t1,t2,df,b1)]
     params=np.column_stack((hdf,hb1,ht1,ht2))
-    unique,inverse=np.unique(params,axis=0,return_inverse=True)
     t1,t2,df,b1=[xp.asarray(x) for x in (ht1,ht2,hdf,hb1)]
-    ids=xp.asarray(inverse)
     ops=[]
     for flip in (p.flip_deg,p.mp_flip2_deg):
         q=replace(p,family="GRE",flip_deg=flip,readout="Monopolar")
         r=rf_estimate(q,h)
-        a,b,_=rf_operator(unique[:,0],unique[:,1],unique[:,2],unique[:,3],q,h,{"rf":r},xp)
-        zero=xp.zeros(len(unique),xp.complex64)
-        xy0,z0=apply_rf(zero,xp.zeros(len(unique),xp.float32),a,b,0.,xp)
-        xy1,z1=apply_rf(zero,xp.ones(len(unique),xp.float32),a,b,0.,xp)
+        a,b,_=grouped_rf_operator(params,q,h,{"rf":r},xp)
+        zero=xp.zeros(len(t1),xp.complex64)
+        xy0,z0=apply_rf(zero,xp.zeros_like(t1),a,b,0.,xp)
+        xy1,z1=apply_rf(zero,xp.ones_like(t1),a,b,0.,xp)
         e=xp.exp(-(dt-p.rf_ms*.001)/t1)
-        ops.append(((z1-z0)[ids]*e,1+(z0[ids]-1)*e,(xy1-xy0)[ids],xy0[ids]))
+        ops.append(((z1-z0)*e,1+(z0-1)*e,xy1-xy0,xy0))
     def relax(z,delay):return 1+(z-1)*xp.exp(-delay/t1)
     powers=[affine_power(op[0],op[1],n) for op in ops]
     def cycle(z):

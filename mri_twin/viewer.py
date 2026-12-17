@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtWidgets, QtGui
 from matplotlib.figure import Figure
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from .sequence_plot import draw_sequence, sequence_view
 from matplotlib.patches import Rectangle
 from scipy.ndimage import map_coordinates
 
@@ -64,8 +65,30 @@ def style_axis(ax,title):
     for spine in ax.spines.values(): spine.set_color("#536779")
 
 
+class ResponsiveButton(QtWidgets.QPushButton):
+    """Allow sidebar to shrink; keep full action name in tooltip/accessibility."""
+    def __init__(self,label,parent=None):
+        super().__init__(label,parent)
+        self.full_label=label
+        self.setToolTip(label);self.setAccessibleName(label)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(32)
+    def minimumSizeHint(self):
+        hint=super().minimumSizeHint()
+        return QtCore.QSize(32,hint.height())
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        text=self.fontMetrics().elidedText(self.full_label,QtCore.Qt.TextElideMode.ElideRight,max(10,self.width()-20))
+        if self.text()!=text:super().setText(text)
+
+
+def sidebar_button(layout,label,fn):
+    b=ResponsiveButton(label); b.clicked.connect(fn); layout.addWidget(b)
+    return b
+
+
 def button(layout,label,fn):
-    b=QtWidgets.QPushButton(label); b.clicked.connect(fn); layout.addWidget(b)
+    b=QtWidgets.QPushButton(label);b.clicked.connect(fn);layout.addWidget(b)
     return b
 
 
@@ -150,49 +173,55 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prescan_signature=None; self.prescan_iterations=0
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
         self.result_mode="overview"; self._result_press=None; self._result_layout=None; self._result_artists=[]; self.kspace_z=0
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.10")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.11")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.main_split=splitter(QtCore.Qt.Orientation.Horizontal); row.addWidget(self.main_split)
-        self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar)
-        sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setMinimumWidth(155); self.main_split.addWidget(sidebar_scroll)
-        side.addWidget(QtWidgets.QLabel("<h2>MRI Digital Twin</h2>Scanner console · 0.10"))
+        self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar);side.setContentsMargins(5,5,5,5);side.setSpacing(5)
+        sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setMinimumWidth(132);sidebar_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff);self.sidebar.setMinimumWidth(0); self.main_split.addWidget(sidebar_scroll)
+        heading=QtWidgets.QLabel("<b>MRI Digital Twin</b><br>Scanner console · 0.11");heading.setWordWrap(True);heading.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred);side.addWidget(heading)
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
-        button(g,"Load phantom / 3D volume…",self._import_phantom)
+        sidebar_button(g,"Load phantom…",self._import_phantom)
         self.model_info=QtWidgets.QLabel("Water Ø 160 mm · fat-like core Ø 70 mm"); self.model_info.setWordWrap(True)
         g.addWidget(self.model_info); side.addWidget(group)
         group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
-        button(g,"Load sequence…",self._load_protocol)
-        button(g,"Save sequence…",self._save_protocol)
-        button(g,"Pulseq workbench…",self._pulseq_workbench)
+        sidebar_button(g,"Load sequence…",self._load_protocol)
+        sidebar_button(g,"Save sequence…",self._save_protocol)
+        sidebar_button(g,"Pulseq workbench…",self._pulseq_workbench)
         side.addWidget(group)
-        group=QtWidgets.QGroupBox("Complete configuration"); g=QtWidgets.QVBoxLayout(group)
-        button(g,"Load configuration…",self._load_session)
-        button(g,"Save configuration…",self._save_session)
+        group=QtWidgets.QGroupBox("Configuration"); g=QtWidgets.QVBoxLayout(group)
+        sidebar_button(g,"Load configuration…",self._load_session)
+        sidebar_button(g,"Save configuration…",self._save_session)
         side.addWidget(group)
         group=QtWidgets.QGroupBox("3D display"); g=QtWidgets.QVBoxLayout(group)
         self.bore_check=QtWidgets.QCheckBox("Scanner bore"); self.bore_check.setChecked(True); g.addWidget(self.bore_check)
         self.coil_check=QtWidgets.QCheckBox("Receive array"); self.coil_check.setChecked(True); g.addWidget(self.coil_check)
         self.label_check=QtWidgets.QCheckBox("Channel labels"); g.addWidget(self.label_check)
         self.fov_check=QtWidgets.QCheckBox("FOV volume"); self.fov_check.setChecked(True); g.addWidget(self.fov_check)
-        self.channel=QtWidgets.QComboBox(); self.channel.addItems(["All channels"]+[f"Rx {i:02}" for i in range(1,17)])
+        self.channel=QtWidgets.QComboBox(); self.channel.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Fixed);self.channel.addItems(["All channels"]+[f"Rx {i:02}" for i in range(1,17)])
         g.addWidget(self.channel)
         g.addWidget(QtWidgets.QLabel("Phantom opacity"))
         self.opacity=QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal); self.opacity.setRange(5,100); self.opacity.setValue(45)
-        g.addWidget(self.opacity); button(g,"Reset 3D camera",self._reset_camera)
+        g.addWidget(self.opacity); sidebar_button(g,"Reset 3D camera",self._reset_camera)
         side.addWidget(group)
-        group=QtWidgets.QGroupBox("Prescan / acquisition"); g=QtWidgets.QVBoxLayout(group)
-        self.localizer_button=button(g,"Run localizer / Auto FOV",self._localizer)
-        self.scan_button=button(g,"SCAN  ▶",self._scan)
+        group=QtWidgets.QGroupBox("Acquisition"); g=QtWidgets.QVBoxLayout(group)
+        self.localizer_button=sidebar_button(g,"Auto FOV / localizer",self._localizer)
+        self.scan_button=sidebar_button(g,"SCAN  ▶",self._scan)
         self.scan_button.setStyleSheet("background:#186f7e;font-weight:bold;font-size:16px;padding:12px;")
         self.scan_time_sidebar=QtWidgets.QLabel("Estimated scanner time: —"); self.scan_time_sidebar.setWordWrap(True); g.addWidget(self.scan_time_sidebar)
         self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
-        self.export_button=button(g,"Export selected data…",self._export); self.export_button.setEnabled(False)
-        self.process_button=button(g,"CLEAR-SWI / QSMxT…",self._process_gre);self.process_button.setEnabled(False)
+        self.export_button=sidebar_button(g,"Export data…",self._export); self.export_button.setEnabled(False)
+        self.process_button=sidebar_button(g,"CLEAR-SWI / QSMxT…",self._process_gre);self.process_button.setEnabled(False)
         side.addWidget(group)
         self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
+        for w in self.sidebar.findChildren(QtWidgets.QGroupBox):
+            w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
+            w.setMinimumWidth(0)
+            if w.layout():w.layout().setContentsMargins(5,6,5,5)
+        for w in self.sidebar.findChildren(QtWidgets.QLabel):
+            w.setWordWrap(True);w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
         side.addStretch()
 
         self.split=splitter(QtCore.Qt.Orientation.Vertical); self.main_split.addWidget(self.split)
@@ -312,13 +341,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self._add(sf,self.pwidgets,"mp_flip2_deg","MP2RAGE INV2 flip (°)",spin(.1,90,5,1,2))
         self._add(sf,self.pwidgets,"mp_inversion_efficiency","MP2RAGE inversion efficiency",spin(.01,1,.96,.01,3))
         self._add(sf,self.pwidgets,"mp_inversion_ms","MP2RAGE inversion duration (ms)",spin(.1,100,10,1,2))
-        seq_right=QtWidgets.QWidget(); seq_layout=QtWidgets.QVBoxLayout(seq_right); seq_layout.setContentsMargins(0,0,0,0)
-        self.sequence_detail_split=splitter(QtCore.Qt.Orientation.Vertical); seq_layout.addWidget(self.sequence_detail_split)
-        self.seq_fig,self.seq_canvas=canvas(); self.sequence_detail_split.addWidget(self.seq_canvas)
+        seq_right=QtWidgets.QWidget(); seq_layout=QtWidgets.QVBoxLayout(seq_right);seq_layout.setContentsMargins(2,2,2,2);seq_layout.setSpacing(3)
+        controls=QtWidgets.QHBoxLayout();seq_layout.addLayout(controls)
+        self.seq_view=QtWidgets.QComboBox();self.seq_view.addItems(["Active events","Full TR","MP2RAGE cycle","INV2 kernel"]);self.seq_view.setToolTip("Active events excludes idle recovery time. Full TR preserves the full time axis. MP2RAGE cycle shows the complete inversion cycle.")
+        self.seq_line=QtWidgets.QComboBox();self.seq_line.addItems(["Outer +ky/+kz","Central ky/kz","Outer −ky/−kz"]);self.seq_line.setToolTip("Representative encoded line, not all phase encodes superimposed.")
+        controls.addWidget(self.seq_view);controls.addWidget(self.seq_line);controls.addStretch()
+        button(controls,"Expand",self._expand_sequence)
+        self.sequence_pages=QtWidgets.QTabWidget();seq_layout.addWidget(self.sequence_pages,1)
+        waveform=QtWidgets.QWidget();wave_layout=QtWidgets.QVBoxLayout(waveform);wave_layout.setContentsMargins(0,0,0,0);wave_layout.setSpacing(0)
+        self.seq_fig,self.seq_canvas=canvas();self.seq_canvas.setMinimumHeight(120)
+        self.seq_toolbar=NavigationToolbar2QT(self.seq_canvas,waveform,coordinates=False);self.seq_toolbar.setIconSize(QtCore.QSize(15,15))
+        wave_layout.addWidget(self.seq_toolbar);wave_layout.addWidget(self.seq_canvas,1)
+        self.sequence_pages.addTab(waveform,"Waveforms")
         self.event_table=QtWidgets.QTableWidget(0,5); self.event_table.setHorizontalHeaderLabels(["Event","Start (ms)","End (ms)","Amplitude / samples","Detail"]); self.event_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.event_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch); self.sequence_detail_split.addWidget(self.event_table)
-        self.sequence_detail_split.setSizes([240,80]); self.sequence_split.addWidget(seq_right)
-        self.sequence_split.setSizes([400,800])
+        self.event_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.sequence_pages.addTab(self.event_table,"Event table")
+        self.sequence_split.addWidget(seq_right);self.sequence_split.setSizes([350,850])
+        self.seq_view.currentIndexChanged.connect(self._redraw_sequence_only);self.seq_line.currentIndexChanged.connect(self._redraw_sequence_only)
         self.settings.addTab(seq,"Sequence Editor")
 
         routine=self._form_tab("Routine / Contrast")
@@ -581,33 +620,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self.validation.setText(str(exc)); self.validation.setStyleSheet("color:#ffae91")
             self.scan_time_sidebar.setText("Estimated scanner time: invalid settings")
 
+    def _sequence_plot_inputs(self,p,h):
+        return sequence_view(p,h,self.seq_view.currentText(),self.seq_line.currentIndex())
+
+    def _redraw_sequence_only(self,*args):
+        if self._busy:return
+        try:
+            p,h=self._protocol(),self._hardware()
+            self._draw_sequence(p,timing(p,h))
+        except Exception as exc:
+            self.seq_fig.clear();self.seq_fig.text(.03,.5,str(exc),color=FG);self.seq_canvas.draw_idle()
+
+    def _expand_sequence(self):
+        try:
+            p,h=self._protocol(),self._hardware()
+            view=self._sequence_plot_inputs(p,h)
+            d=QtWidgets.QDialog(self);d.setWindowTitle("Scientific sequence timing");d.resize(1250,800)
+            lay=QtWidgets.QVBoxLayout(d)
+            fig,cv=canvas();toolbar=NavigationToolbar2QT(cv,d)
+            lay.addWidget(toolbar);lay.addWidget(cv,1)
+            draw_sequence(fig,p,view)
+            b=QtWidgets.QPushButton("Close");b.clicked.connect(d.accept);lay.addWidget(b)
+            cv.draw();d.exec()
+        except Exception as exc:self._error("Sequence diagram",exc)
+
     def _draw_sequence(self,p,t):
-        self.seq_fig.clear(); axs=self.seq_fig.subplots(5,1,sharex=True)
-        for a,label in zip(axs,["RF","Gx","Gy","Gz","ADC"]):
-            a.set_facecolor(BG); a.tick_params(colors=FG,labelsize=7)
-            a.set_ylabel(label,color=FG,fontsize=8,rotation=0,labelpad=13)
-            for sp in a.spines.values():sp.set_color("#354553")
-            a.axhline(0,color="#536779",lw=.6)
-        pulses=t.get("rf_events",[dict(start=t["rf_start_s"],duration=t["rf_s"],rf=t["rf"],role="Excitation",phase=0.)])
-        rows=[]
-        for q in pulses:
-            rf_time=(q["start"]+np.linspace(0,q["duration"],len(q["rf"]["envelope"])))*1000
-            axs[0].plot(rf_time,q["rf"]["envelope"]*q["rf"]["b1_ut"],color="#c5a6fa")
-            rows.append((q["role"],q["start"]*1000,(q["start"]+q["duration"])*1000,f"{q['rf']['b1_ut']:.3g} µT",f"phase {np.rad2deg(q['phase']):g}°"))
-        for a,k in zip(axs[1:4],["Gx","Gy","Gz"]):
-            for start,rise,fall,end,peak in t["waves"][k]:
-                a.plot(np.array([start,rise,fall,end])*1000,[0,peak*1000,peak*1000,0],color=ACC)
-                rows.append((k,start*1000,end*1000,f"{peak*1000:.3g} mT/m","trapezoid"))
-        for j,(start,end) in enumerate(t["adc"]):
-            axs[4].fill_between([start*1000,end*1000],[1,1],color="#72dba9")
-            rows.append(("ADC",start*1000,end*1000,str(p.matrix[0]),f"line {j+1}"))
-        rows.sort(key=lambda x:x[1]); self.event_table.setRowCount(len(rows))
+        mp=p.family=="MP2RAGE"
+        for idx in (2,3):self.seq_view.model().item(idx).setEnabled(mp)
+        if not mp and self.seq_view.currentIndex()>1:
+            blocked=self.seq_view.blockSignals(True);self.seq_view.setCurrentIndex(0);self.seq_view.blockSignals(blocked)
+        self.seq_line.setEnabled(p.family!="EPI" and self.seq_view.currentIndex()!=2)
+        view=self._sequence_plot_inputs(p,self._hardware())
+        rows=draw_sequence(self.seq_fig,p,view)
+        self.seq_toolbar.update()
+        self.event_table.setRowCount(len(rows))
         for i,row in enumerate(rows):
-            for j,value in enumerate(row):self.event_table.setItem(i,j,QtWidgets.QTableWidgetItem(f"{value:.4f}" if isinstance(value,(float,np.floating)) else str(value)))
-        for te in p.te_ms:
-            for a in axs:a.axvline(te+t["rf_center_s"]*1000,color="#9baabc",ls=":",lw=.6)
-        axs[-1].set_xlabel("Time from TR start (ms)",color=FG,fontsize=8)
-        axs[-1].set_xlim(0,max(p.tr_ms,t["min_tr_ms"])*1.03)
+            for j,value in enumerate(row):
+                self.event_table.setItem(i,j,QtWidgets.QTableWidgetItem(f"{value:.4f}" if isinstance(value,(float,np.floating)) else str(value)))
         self.seq_canvas.draw_idle()
 
     def _build_scene(self):
@@ -972,7 +1021,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 margin=self.margin.value(),camera=[list(x) for x in self.plotter.camera_position],
                 settings_tab=self.settings.currentIndex(),split=self.split.sizes(),pulseq=self.pulseq_state,
                 main_split=self.main_split.sizes(),plan_split=self.plan_split.sizes(),plan_rows=[w.sizes() for w in self.plan_rows],
-                sequence_split=self.sequence_split.sizes(),sequence_detail_split=self.sequence_detail_split.sizes())
+                sequence_split=self.sequence_split.sizes())
             write_session(Path(path).with_suffix(".json"),self._protocol(),self._hardware(),spec,view,self.current_preset,self.auto_field.isChecked())
             self.side_status.setText("Complete configuration saved (source phantom referenced, no acquisition data).")
         except Exception as exc:self._error("Save configuration",exc)
@@ -1013,7 +1062,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.channel.setCurrentIndex(view["channel"]);self.opacity.setValue(view["opacity"])
                 self.margin.setValue(view["margin"]);self.plotter.camera_position=view["camera"]
                 self.settings.setCurrentIndex(view["settings_tab"]);self.split.setSizes(view["split"])
-                for key,w in (("main_split",self.main_split),("plan_split",self.plan_split),("sequence_split",self.sequence_split),("sequence_detail_split",self.sequence_detail_split)):
+                for key,w in (("main_split",self.main_split),("plan_split",self.plan_split),("sequence_split",self.sequence_split)):
                     if key in view:w.setSizes(view[key])
                 for w,sizes in zip(self.plan_rows,view.get("plan_rows",[])):w.setSizes(sizes)
             finally:self._busy=False
