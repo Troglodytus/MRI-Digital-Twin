@@ -3,6 +3,7 @@ Ideal inversion efficiency and perfect transverse reset; no adiabatic waveform s
 """
 from dataclasses import replace
 import numpy as np
+from .planning_geometry import world_points
 from scipy.fft import fftn
 from .protocol import gre_timing,rf_estimate
 from .bloch import backend,to_host,rf_operator,apply_rf,spin_chunks,spin_chunk_size,sampling_axes
@@ -166,7 +167,7 @@ def encode_mp2rage(raw,p,h,s,tissues,fit,scale,progress):
     common=xp.asarray(np.exp(ref*times).astype(np.complex64))
     flat_device=xp.asarray(flat);phase_device=xp.asarray(phase)
     residual_device=xp.asarray(residual);ix=tuple(xp.asarray(i) for i in indices)
-    size=int(np.prod(fine,dtype=np.int64));points=xyz*.001
+    size=int(np.prod(fine,dtype=np.int64));points=world_points(p,xyz)*.001
     total=nc*2*len(pn)*len(nodes);done=0
     def advance():
         nonlocal done

@@ -6,6 +6,7 @@ Continuous timing, not a scanner raster or scanner-ready Pulseq export.
 """
 from dataclasses import replace
 import numpy as np
+from .planning_geometry import slice_center_projection
 from .protocol import validate_parameters,rf_estimate,trapezoid,gre_timing
 
 
@@ -93,6 +94,6 @@ def compile_sequence(p,h,ky_index=None,kz_index=None):
     sar=h.absorption_w_per_ut2*rms*rms/h.absorbing_mass_kg if h.absorption_w_per_ut2>0 else None
     r=dict(check["rf"],b1_ut=peak,b1_rms_ut=float(rms),duty=sum(q["duration"] for q in pulses)/tr,sar_w_kg=sar)
     return dict(errors=list(dict.fromkeys(errors)),waves=waves,rf_s=rf,rf_start_s=rf0,rf_center_s=center,
-        slice_gradient_mt_m=gz*1000,rf_carrier_hz=h.carrier_hz+gamma*gz*p.center_mm[2]*.001,
+        slice_gradient_mt_m=gz*1000,rf_carrier_hz=h.carrier_hz+gamma*gz*slice_center_projection(p)*.001,
         adc=adc,adc_labels=labels,rf_events=pulses,dwell_s=dwell,readout_mt_m=gx*1000,
         min_tr_ms=mintr*1000,rf=r)

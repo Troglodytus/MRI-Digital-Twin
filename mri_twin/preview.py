@@ -2,12 +2,13 @@
 
 Not a time-stepped Bloch, full-wave, or validated scanner model.
 """
-from dataclasses import asdict
+from dataclasses import asdict,replace
 import json
 import shutil
 import tempfile
 from pathlib import Path
 import numpy as np
+from .planning_geometry import world_points, oriented_bounds, acquisition_affine
 from scipy.special import ellipk, ellipe
 from scipy.fft import fftn, ifftn, fftshift, ifftshift
 from .geometry import Scanner
@@ -15,6 +16,7 @@ from .protocol import GAMMA_HZ_T, timing
 from .field_model import maps_at, shim_fit
 from .bloch import direct_encode, estimate_work
 from .fast_bloch import encode_steady
+from .pcfm_assist import AI_ENGINE, preview_protocol, preview_hardware
 
 
 def loop_field(points,loop):
@@ -54,10 +56,10 @@ def resource_estimate(p,s,h=None):
     disk=n*(8*c*(e+1)+16*e+1+4*4+3*4+1+(12 if getattr(s.phantom,"heterogeneous",False) else 4 if s.phantom.kind=="pd_volume" else 0))
     # Conservative working set estimate for one coil, one tissue FFT and one echo.
     ram=n*160+128*2**20
-    if h is not None and h.simulation_engine=="Bloch":
+    if h is not None and h.simulation_engine in ("Bloch",AI_ENGINE):
         # Two complex readout kernels for bipolar GRE plus spin and coil arrays.
         ram+=h.bloch_chunk_spins*(16*p.matrix[0]+32*s.receive.channels+512+(8*p.matrix[1] if p.family=="EPI" else 0))
-    if h is not None and h.simulation_engine=="Bloch" and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+    if h is not None and h.simulation_engine in ("Bloch",AI_ENGINE) and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
         spins=estimate_work(p,h,s)["spin_upper"]
         fine=n*h.supersampling**(2 if p.is_2d else 3)
         ram+=spins*(160+24*e)+fine*48
@@ -85,22 +87,23 @@ def coverage_warning(p,s,h=None):
         radius=q.radius_m*1000
         extent=np.array([.90,1.,.96])*radius if q.kind=="brain" else np.full(3,radius)
         bounds=np.column_stack((center-extent,center+extent))
+    bounds=oriented_bounds(p,bounds)
     lo=np.asarray(p.center_mm)-np.asarray(p.fov_mm)/2
     hi=np.asarray(p.center_mm)+np.asarray(p.fov_mm)/2
     dims=2 if p.is_2d else 3
     axes=["XYZ"[i] for i in range(dims) if lo[i]>bounds[i,0]+1e-6 or hi[i]<bounds[i,1]-1e-6]
     if not axes:return ""
     behavior=("out-of-FOV spins are included; ideal Cartesian encoding can fold signal back (no anti-alias filters)."
-        if h is not None and h.simulation_engine=="Bloch" and h.bloch_support=="Full phantom"
+        if h is not None and h.simulation_engine in ("Bloch",AI_ENGINE) and h.bloch_support=="Full phantom"
         else "tissue is cropped, not aliased/wrapped.")
     return "Phantom extends outside FOV ("+", ".join(axes)+"). Acquisition allowed: "+behavior
 
 
 def validate_preview(p,h,s):
     t=timing(p,h)
-    if p.family=="MP2RAGE" and (h.simulation_engine!="Bloch" or h.bloch_encoding!="Steady-state FFT"):raise ValueError("MP2RAGE requires Bloch / Steady-state FFT.")
-    if getattr(s.phantom,"quantitative",False) and h.simulation_engine!="Bloch":raise ValueError("Quantitative relaxation maps require Bloch mode.")
-    if p.family!="GRE" and h.simulation_engine!="Bloch":raise ValueError("Spin Echo, EPI and MP2RAGE require the Bloch engine.")
+    if p.family=="MP2RAGE" and (h.simulation_engine not in ("Bloch",AI_ENGINE) or h.bloch_encoding!="Steady-state FFT"):raise ValueError("MP2RAGE requires Bloch / Steady-state FFT.")
+    if getattr(s.phantom,"quantitative",False) and h.simulation_engine not in ("Bloch",AI_ENGINE):raise ValueError("Quantitative relaxation maps require Bloch mode.")
+    if p.family!="GRE" and h.simulation_engine not in ("Bloch",AI_ENGINE):raise ValueError("Spin Echo, EPI and MP2RAGE require the Bloch engine.")
     if p.parallel_mode!="Off" and h.kspace_fraction_pct!=100:raise ValueError("Parallel imaging requires 100% k-space support; truncation is a separate experiment.")
     if t["errors"]: raise ValueError("\n".join(t["errors"]))
     if not 0<=s.phantom.inner_radius_m<s.phantom.radius_m:
@@ -111,7 +114,7 @@ def validate_preview(p,h,s):
     if h.bloch_encoding not in ("Direct","Steady-state FFT") or not 2<=h.bloch_readout_nodes<=65:
         raise ValueError("Invalid Bloch encoding settings.")
     if h.tissue_defaults not in ("Field-dependent","Fixed 3T"):raise ValueError("Invalid tissue defaults mode.")
-    if h.simulation_engine not in ("Analytical","Bloch") or h.bloch_decay not in ("Effective T2*","Intrinsic T2","Isochromats (T2*)") or h.bloch_support not in ("Prescribed FOV","Full phantom"):
+    if h.simulation_engine not in ("Analytical","Bloch",AI_ENGINE) or h.bloch_decay not in ("Effective T2*","Intrinsic T2","Isochromats (T2*)") or h.bloch_support not in ("Prescribed FOV","Full phantom"):
         raise ValueError("Invalid simulation engine, decay model or support.")
     if not .1<=h.bloch_rf_step_us<=100 or not 0<=h.bloch_slice_extent<=15 or not 1<=h.bloch_isochromats<=64 or not 256<=h.bloch_chunk_spins<=65536:
         raise ValueError("Invalid Bloch integration settings.")
@@ -123,7 +126,7 @@ def validate_preview(p,h,s):
         raise ValueError("Invalid acquisition imperfections.")
     if h.shim_mode not in ("Off","First order","Second order") or h.apodization not in ("None","Hann") or h.fft_backend not in ("CPU","Auto","CUDA"):
         raise ValueError("Unsupported simulation option.")
-    if p.is_2d and abs(p.center_mm[2]-s.phantom.center_m[2]*1000)>s.phantom.radius_m*1000+p.fov_mm[2]/2:
+    if p.is_2d and not any(p.orientation_deg) and abs(p.center_mm[2]-s.phantom.center_m[2]*1000)>s.phantom.radius_m*1000+p.fov_mm[2]/2:
         raise ValueError("Slice does not intersect phantom.")
     disk,ram=resource_estimate(p,s,h)
     free=shutil.disk_usage(tempfile.gettempdir()).free
@@ -247,7 +250,7 @@ def occupancy(axes,p,s,sl,tissues,h,return_pd=False):
         for dy in offsets:
             for dz in offsets:
                 shift=np.asarray([dx,dy,dz])*p.voxel_mm
-                points=(xyz+shift)*1e-3
+                points=world_points(p,xyz+shift)*1e-3
                 if getattr(s.phantom,"heterogeneous",False):
                     f=s.phantom.fractions_at(points)
                     count+=np.moveaxis(f,-1,0)
@@ -265,6 +268,14 @@ def occupancy(axes,p,s,sl,tissues,h,return_pd=False):
 def acquire(p,h,s=None,progress=lambda x:None):
     from .parallel import sampling,grappa,acquisition_stats
     s=s or Scanner()
+    requested=p;requested_samples=h.supersampling
+    assisted=h.simulation_engine==AI_ENGINE
+    if assisted:
+        p=preview_protocol(p,h.ai_preview_matrix)
+        h=preview_hardware(h)
+        # Preview chooses accelerated encoding except EPI; requested physical
+        # parameters are kept. Do not silently override an explicit Direct choice.
+        # Full-resolution remains available by setting the matrix limit to zero.
     t=validate_preview(p,h,s)
     transform,backend=fft_engine(h.fft_backend)
     axes=grid_axes(p)
@@ -291,22 +302,22 @@ def acquire(p,h,s=None,progress=lambda x:None):
             fractions[:,:,:,sl]=count
             total=count.sum(axis=0)
             if relaxation_maps:
-                for dest,values in zip(relaxation_maps,s.phantom.relaxation_at(xyz*1e-3)):dest[:,:,sl]=np.where(total>0,values,0)
+                for dest,values in zip(relaxation_maps,s.phantom.relaxation_at(world_points(p,xyz)*1e-3)):dest[:,:,sl]=np.where(total>0,values,0)
             dom=np.asarray([t["label"] for t in tissues],np.uint8)[count.argmax(axis=0)]
             labels[:,:,sl]=np.where(total>0,dom,0)
-            a,b,c=maps_at(xyz,h,fit)
+            a,b,c=maps_at(world_points(p,xyz),h,fit)
             pre[:,:,sl]=a; post[:,:,sl]=b; b1[:,:,sl]=c
             if (total>0).any():
                 fmin=min(fmin,float(b[total>0].min())); fmax=max(fmax,float(b[total>0].max()))
         if not np.isfinite(fmin):raise ValueError("No tissue sampled in nominal FOV; adjust slice position or resolution.")
         centers=np.linspace(fmin,fmax,h.field_bins) if fmax-fmin>1e-5 else np.array([fmin])
-        freq_index=None if h.simulation_engine=="Bloch" or len(centers)==1 else np.clip((post-fmin)/(centers[1]-centers[0]),0,len(centers)-1)
+        freq_index=None if h.simulation_engine in ("Bloch",AI_ENGINE) or len(centers)==1 else np.clip((post-fmin)/(centers[1]-centers[0]),0,len(centers)-1)
         sens=out.allocate("receive_sensitivity",(nc,*shape),np.complex64)
         scale=0.
         for i,loop in enumerate(s.receive.loops()):
             for z in range(0,shape[2],slab):
                 sl=slice(z,min(z+slab,shape[2]))
-                xyz=np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1)*1e-3
+                xyz=world_points(p,np.stack(np.meshgrid(axes[0],axes[1],axes[2][sl],indexing="ij"),axis=-1))*1e-3
                 mask=labels[:,:,sl]!=0
                 r=xyz.reshape(-1,3)-np.asarray(loop.center_m)
                 axial=r@np.asarray(loop.normal)
@@ -363,13 +374,15 @@ def acquire(p,h,s=None,progress=lambda x:None):
         sigma=h.noise_std*np.sqrt(np.prod(shape)/p.averages)
         constant_b1=h.b1_x_pct==0
         bloch_meta=None
-        if h.simulation_engine=="Bloch":
+        if h.simulation_engine in ("Bloch",AI_ENGINE):
             if p.family=="MP2RAGE":
                 from .mp2rage import encode_mp2rage
                 bloch_meta=encode_mp2rage(raw,p,h,s,tissues,fit,scale,progress)
             elif h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
                 bloch_meta=encode_steady(raw,p,h,s,tissues,fit,scale,progress)
             else:bloch_meta=direct_encode(raw,p,h,s,tissues,fit,scale,progress)
+            if assisted and "pcfm" not in bloch_meta:
+                bloch_meta["pcfm"]=dict(status="physics-only fallback",detail="PCFM pilot supports steady-state GRE / Spin Echo only.",attempted=0,accepted=0,used_spin_echoes=0)
             backend=bloch_meta["backend"]
         for c in range(nc):
             if h.simulation_engine=="Analytical":
@@ -440,8 +453,7 @@ def acquire(p,h,s=None,progress=lambda x:None):
             from .mp2rage import uniform_image
             out.allocate("mp2rage_uni",shape,np.float32)[:]=uniform_image(combined[0],combined[1])
             out["image_labels"]=np.array(["INV1","INV2"])
-        affine=np.eye(4); affine[:3,:3]=np.diag(p.voxel_mm)
-        affine[:3,3]=[axis[0] for axis in axes]
+        affine=acquisition_affine(p)
         out.update(adc_time_from_rf_center_s=adc_times,readout_polarity=np.asarray(polarity_list),
             receive_scale_t_per_a=np.array(scale),affine_mm=affine,te_ms=np.repeat(p.te_ms,2) if p.family=="MP2RAGE" else np.asarray(p.te_ms),
             metadata=np.array(json.dumps({"protocol":asdict(p),"hardware":asdict(h),
@@ -449,12 +461,13 @@ def acquire(p,h,s=None,progress=lambda x:None):
             "coverage_warning":t["coverage_warning"],"tissues":tissues,"shim":shim_stats,"fft_backend":backend,
             "frequency_bins_hz":centers.tolist() if bloch_meta is None else [],
             "engine":h.simulation_engine,"bloch":bloch_meta,
+            "ai_assisted":(dict(requested_protocol=asdict(requested),preview_matrix=list(p.matrix),matrix_reduced=p.matrix!=requested.matrix,requested_supersampling=requested_samples,preview_supersampling=h.supersampling,**(bloch_meta.get("pcfm",{}) if bloch_meta else {})) if assisted else None),
             "parallel_imaging":dict(mode=p.parallel_mode,**acquisition_stats(p),calibration=grappa_info,
                 sampling="actual selected TRs in direct Cartesian Bloch; steady-state/analytical FFT evaluated then masked"),
             "max_bin_step_readout_phase_rad":float(2*np.pi*(centers[1]-centers[0])*np.max(np.abs(adc_times-np.asarray(p.te_ms)[:,None]*1e-3))) if bloch_meta is None and len(centers)>1 else 0.,
             "slice_gradient_mt_m":t["slice_gradient_mt_m"],"rf_center_s":t["rf_center_s"],"rf_carrier_hz":t["rf_carrier_hz"],
             "model":(f"Bloch {p.family}; finite RF; explicit spin positions; "+bloch_meta["adc_generation"]+"; magnetostatic receive" if bloch_meta is not None else "ideal spoiled GRE; ideal 2D slab or nonselective 3D; empirical T2star; subvoxel tissue fractions; exact voxel echo-centre phase; frequency interpolation during readout; magnetostatic receive"),
-            "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT; fractions tissue,x,y,z",
+            "array_axes":"echo,coil,x,y,z; image echo,x,y,z; centered FFT in acquisition-local axes; affine maps to scanner world; fractions tissue,x,y,z",
             "receive_map":"shared maximum within object; excluded within 1.2 mm of ideal filament; no loading",
             "phase":"Mplus=Mx+iMy; negative phase for positive frequency offset and positive gradients; v0.5 changed analytical offset convention",
             "noise":"complex Gaussian; std per real/imag component in image-equivalent single-coil arbitrary units",

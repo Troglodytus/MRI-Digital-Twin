@@ -6,11 +6,13 @@ transient or imperfect-spoiling simulation. RF is integrated at each spin;
 readout relaxation/off-resonance is interpolated between temporal FFT nodes.
 """
 import numpy as np
+from .planning_geometry import world_points
 from scipy.fft import fftn
 from .bloch import (backend,to_host,rf_operator,apply_rf,gradient_integral,
                     spin_chunks,spin_chunk_size,sampling_axes)
 from .protocol import timing
 from .rf_accel import grouped_rf_operator
+from .pcfm_assist import AI_ENGINE, PCFMAssist
 
 
 def pulse_events(p,h,t):
@@ -102,10 +104,14 @@ def encode_steady(raw,p,h,s,tissues,fit,scale,progress):
     axes=sampling_axes(p,h,s)
     chunks=max(1,int(np.ceil(np.prod([len(a) for a in axes],dtype=np.int64)/spin_chunk_size(h,s))))
     positions=[]; densities=[]; rates=[]; amplitudes=[]; steps=[]
+    assist=PCFMAssist(h) if h.simulation_engine==AI_ENGINE else None
+    last_rf=max(q["start"]+q["duration"] for q in pulse_events(p,h,t))
+    elapsed=t["rf_center_s"]+np.asarray(p.te_ms)*.001-last_rf
     for j,group in enumerate(spin_chunks(p,h,s,tissues,fit)):
         if group is not None:
             xyz,density,t1,t2,df,b1=group
             echo,steps=steady_state_spins(p,h,t,xyz,t1,t2,df,b1,xp)
+            if assist is not None:echo=assist.apply(echo,t2,df,elapsed)
             positions.append(xyz);densities.append(density)
             rates.append((-1/t2-2j*np.pi*df).astype(np.complex64))
             amplitudes.append(echo.astype(np.complex64))
@@ -127,7 +133,7 @@ def encode_steady(raw,p,h,s,tissues,fit,scale,progress):
     flat_device=xp.asarray(flat); phase_device=xp.asarray(phase)
     residual_device=xp.asarray(residual)
     ix=tuple(xp.asarray(i) for i in indices)
-    points=xyz*.001
+    points=world_points(p,xyz)*.001
     for c,loop in enumerate(s.receive.loops()):
         d=points-np.asarray(loop.center_m); normal=np.asarray(loop.normal)
         z=d@normal; rho=np.linalg.norm(d-z[:,None]*normal,axis=1)
@@ -174,4 +180,5 @@ def encode_steady(raw,p,h,s,tissues,fit,scale,progress):
         steady_state=True,dummy_scans_simulated=False,spoiling_simulated="Ideal transverse reset",
         readout_nodes={str(k):len(v[0]) for k,v in nodes.items()},
         readout_interpolation_bound=max_error,
-        phase_convention="Mx+iMy; negative frequency and gradient phase")
+        phase_convention="Mx+iMy; negative frequency and gradient phase",
+        **({"pcfm":assist.metadata()} if assist is not None else {}))

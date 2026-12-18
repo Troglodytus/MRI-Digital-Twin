@@ -2,6 +2,7 @@
 import sys
 import json
 import tempfile
+import time
 from dataclasses import asdict
 from dataclasses import fields, replace
 from pathlib import Path
@@ -12,7 +13,8 @@ from qtpy import QtCore, QtWidgets, QtGui
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from .sequence_plot import draw_sequence, sequence_view
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Polygon
+from scipy.spatial import ConvexHull
 from scipy.ndimage import map_coordinates
 
 from .geometry import Scanner, WaterSphere
@@ -29,6 +31,11 @@ from .exports import PRODUCTS, export_selected
 from .field_model import shim_fit
 from .prescan import adjust,measure,readiness
 from .view_navigation import PLANES, move_crosshair, step_slice, is_drag
+from .planning_geometry import (AXES,rotation,fov_corners,face_handles,planar_box,edit_geometry,world_points,oriented_bounds,slice_polygon)
+from .localizer import scout_protocols,scout_hardware
+from .scan_history import ScanHistory
+from .compare_view import Comparison,HistoryList
+from .pcfm_assist import AI_ENGINE,preview_protocol,preview_hardware
 
 
 BG="#111923"
@@ -148,6 +155,30 @@ class ScanThread(QtCore.QThread):
         except Exception as exc: self.failed.emit(str(exc))
 
 
+class ScoutThread(ScanThread):
+    def __init__(self,bounds,margin,h,s,parent=None):
+        super().__init__(None,scout_hardware(h),s,parent)
+        self.bounds=bounds;self.margin=margin
+    def run(self):
+        try:
+            scouts={}
+            for i,(axis,p) in enumerate(scout_protocols(self.bounds,self.margin,self.h)):
+                result=acquire(p,self.h,self.s,lambda n:self._progress((i*100+n)//3))
+                try:
+                    im=np.array(result["magnitude"][0,:,:,0],copy=True)
+                    u,v=AXES[axis]
+                    a=result["affine_mm"]
+                    # scout read/phase axes point along positive scanner u/v.
+                    du,dv=p.voxel_mm[:2]; origin=a[:3,3]
+                    extent=(origin[u]-du/2,origin[u]+(p.matrix[0]-.5)*du,
+                            origin[v]-dv/2,origin[v]+(p.matrix[1]-.5)*dv)
+                    scouts[axis]=(im,extent,p.center_mm[axis])
+                finally:result.close()
+            self.completed.emit(scouts)
+        except ScanCancelled:self.cancelled.emit()
+        except Exception as exc:self.failed.emit(str(exc))
+
+
 class ExportThread(QtCore.QThread):
     completed=QtCore.Signal(str)
     failed=QtCore.Signal(str)
@@ -170,21 +201,27 @@ class MainWindow(QtWidgets.QMainWindow):
         self.brain_actors=[]; self._calibration_identity=None
         self._last_field=3.; self.current_preset="ME-GRE"; self.phantom_source={"kind":"sphere","radius_mm":35.}; self.pulseq_state=None
         self.result=None; self.worker=None; self.export_worker=None; self._busy=True
+        self.history=ScanHistory(limit=6);self.patient=None;self.patient_loaded=False
+        self.localizer_ready=False;self._retain_saved_geometry=False;self.scouts={};self.planning_panes={};self.planning_overlays={}
+        self._planning_drag=None;self._last_drag_render=0.;self._scan_started=0.;self._trusted_pcfm=None
         self.prescan_signature=None; self.prescan_iterations=0
         self.voxel=None; self.shared_peak=1.; self.result_axes={}; self._result_updating=False
         self.result_mode="overview"; self._result_press=None; self._result_layout=None; self._result_artists=[]; self.kspace_z=0
-        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.11")
+        self.setWindowTitle("MRI Digital Twin | Scanner Console 0.12")
         self.resize(1550,950); self.setStyleSheet(STYLE)
         root=QtWidgets.QWidget(); self.setCentralWidget(root)
         row=QtWidgets.QHBoxLayout(root); row.setContentsMargins(6,6,6,6)
         self.main_split=splitter(QtCore.Qt.Orientation.Horizontal); row.addWidget(self.main_split)
         self.sidebar=QtWidgets.QWidget(); side=QtWidgets.QVBoxLayout(self.sidebar);side.setContentsMargins(5,5,5,5);side.setSpacing(5)
         sidebar_scroll=scroll(self.sidebar); sidebar_scroll.setMinimumWidth(132);sidebar_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff);self.sidebar.setMinimumWidth(0); self.main_split.addWidget(sidebar_scroll)
-        heading=QtWidgets.QLabel("<b>MRI Digital Twin</b><br>Scanner console · 0.11");heading.setWordWrap(True);heading.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred);side.addWidget(heading)
+        heading=QtWidgets.QLabel("<b>MRI Digital Twin</b><br>Scanner console · 0.12");heading.setWordWrap(True);heading.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred);side.addWidget(heading)
         self.info=QtWidgets.QLabel(); self.info.setWordWrap(True); side.addWidget(self.info)
         group=QtWidgets.QGroupBox("Patient / phantom"); g=QtWidgets.QVBoxLayout(group)
-        sidebar_button(g,"Load phantom…",self._import_phantom)
-        self.model_info=QtWidgets.QLabel("Water Ø 160 mm · fat-like core Ø 70 mm"); self.model_info.setWordWrap(True)
+        self.patient_button=sidebar_button(g,"1 · Patient details…",self._patient_dialog)
+        self.patient_info=QtWidgets.QLabel("No patient registered");self.patient_info.setWordWrap(True);g.addWidget(self.patient_info)
+        self.load_patient_button=sidebar_button(g,"2 · Place patient / load phantom…",self._import_phantom)
+        self.demo_button=sidebar_button(g,"Place demo water/fat phantom",self._place_demo)
+        self.model_info=QtWidgets.QLabel("Scanner empty"); self.model_info.setWordWrap(True)
         g.addWidget(self.model_info); side.addWidget(group)
         group=QtWidgets.QGroupBox("Protocol"); g=QtWidgets.QVBoxLayout(group)
         sidebar_button(g,"Load sequence…",self._load_protocol)
@@ -207,15 +244,15 @@ class MainWindow(QtWidgets.QMainWindow):
         g.addWidget(self.opacity); sidebar_button(g,"Reset 3D camera",self._reset_camera)
         side.addWidget(group)
         group=QtWidgets.QGroupBox("Acquisition"); g=QtWidgets.QVBoxLayout(group)
-        self.localizer_button=sidebar_button(g,"Auto FOV / localizer",self._localizer)
-        self.scan_button=sidebar_button(g,"SCAN  ▶",self._scan)
+        self.localizer_button=sidebar_button(g,"3 · Run localizer",self._localizer)
+        self.scan_button=sidebar_button(g,"5 · SCAN  ▶",self._scan)
         self.scan_button.setStyleSheet("background:#186f7e;font-weight:bold;font-size:16px;padding:12px;")
         self.scan_time_sidebar=QtWidgets.QLabel("Estimated scanner time: —"); self.scan_time_sidebar.setWordWrap(True); g.addWidget(self.scan_time_sidebar)
         self.progress=QtWidgets.QProgressBar(); self.progress.setRange(0,100); g.addWidget(self.progress)
         self.export_button=sidebar_button(g,"Export data…",self._export); self.export_button.setEnabled(False)
         self.process_button=sidebar_button(g,"CLEAR-SWI / QSMxT…",self._process_gre);self.process_button.setEnabled(False)
         side.addWidget(group)
-        self.side_status=QtWidgets.QLabel("Ready — reference preview"); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
+        self.side_status=QtWidgets.QLabel("Register a teaching case to begin."); self.side_status.setWordWrap(True); side.addWidget(self.side_status)
         for w in self.sidebar.findChildren(QtWidgets.QGroupBox):
             w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
             w.setMinimumWidth(0)
@@ -223,11 +260,28 @@ class MainWindow(QtWidgets.QMainWindow):
         for w in self.sidebar.findChildren(QtWidgets.QLabel):
             w.setWordWrap(True);w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
         side.addStretch()
+        history_group=QtWidgets.QGroupBox("Recent scans");history_layout=QtWidgets.QVBoxLayout(history_group)
+        self.history_list=HistoryList();self.history_list.setWordWrap(True);history_layout.addWidget(self.history_list)
+        history_hint=QtWidgets.QLabel("Drag into Compare A/B; double-click to review/export. Last six scans.")
+        history_hint.setWordWrap(True);history_layout.addWidget(history_hint)
+        self.history_list.itemDoubleClicked.connect(self._history_open)
+        self.history_list.dragStarted.connect(self._open_compare)
+        sidebar_button(history_layout,"Compare A/B",self._open_compare)
+        sidebar_button(history_layout,"Remove selected scan",self._history_remove)
+        side.addWidget(history_group)
+        history_group.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
+        history_group.setMinimumWidth(0);history_hint.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
 
         self.split=splitter(QtCore.Qt.Orientation.Vertical); self.main_split.addWidget(self.split)
         self.main_split.setStretchFactor(0,0); self.main_split.setStretchFactor(1,1); self.main_split.setSizes([244,1290])
         self.visual=QtWidgets.QTabWidget(); self.split.addWidget(self.visual)
         plan=QtWidgets.QWidget(); plan_layout=QtWidgets.QVBoxLayout(plan); plan_layout.setContentsMargins(3,3,3,3)
+        plan_bar=QtWidgets.QHBoxLayout();plan_layout.addLayout(plan_bar)
+        self.workflow_label=QtWidgets.QLabel("Register patient, then place phantom in scanner.");self.workflow_label.setWordWrap(True);plan_bar.addWidget(self.workflow_label,1)
+        self.geometry_lock=QtWidgets.QComboBox();self.geometry_lock.addItems(["Lock matrix","Lock voxel size","Lock aspect ratio"]);plan_bar.addWidget(self.geometry_lock)
+        self.follow_fov=QtWidgets.QCheckBox("Follow FOV centre");self.follow_fov.setChecked(True);plan_bar.addWidget(self.follow_fov)
+        self.fit_button=button(plan_bar,"Fit FOV",self._fit_fov)
+        self.reset_angle=button(plan_bar,"Reset angle",self._reset_orientation)
         self.plan_split=splitter(QtCore.Qt.Orientation.Vertical); plan_layout.addWidget(self.plan_split)
         self.plan_rows=[splitter(QtCore.Qt.Orientation.Horizontal) for _ in range(2)]
         for w in self.plan_rows:self.plan_split.addWidget(w); w.setMinimumHeight(100)
@@ -241,8 +295,12 @@ class MainWindow(QtWidgets.QMainWindow):
             fig,cv=canvas(); lay.addWidget(cv,1)
             line=QtWidgets.QHBoxLayout(); line.addWidget(QtWidgets.QLabel("Slice position (mm)"))
             w=spin(-1000,1000,0,2,1); line.addWidget(w); lay.addLayout(line)
-            self.planning[axis]=(title,fig,cv,w); w.valueChanged.connect(self._refresh_views)
+            self.planning[axis]=(title,fig,cv,w); self.planning_panes[axis]=pane;w.valueChanged.connect(self._refresh_views)
             cv.mpl_connect("button_press_event",lambda event,axis=axis:self._planning_click(event,axis))
+            cv.mpl_connect("motion_notify_event",lambda event,axis=axis:self._planning_motion(event,axis))
+            cv.mpl_connect("button_release_event",lambda event,axis=axis:self._planning_release(event,axis))
+            cv.mpl_connect("scroll_event",lambda event,axis=axis:self._planning_scroll(event,axis))
+            cv.mpl_connect("figure_leave_event",lambda event,axis=axis:self._planning_release(event,axis))
             pane.setMinimumSize(100,90); self.plan_rows[pos[0]].addWidget(pane)
         for w in self.plan_rows:
             w.setStretchFactor(0,1); w.setStretchFactor(1,1); w.setSizes([600,600])
@@ -273,6 +331,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result_hint=QtWidgets.QLabel("Click a panel to enlarge. Drag crosshair to navigate; wheel changes slice."); self.result_hint.setWordWrap(True); rl.addWidget(self.result_hint)
         self.result_fig,self.result_canvas=canvas(); rl.addWidget(self.result_canvas,1)
         self.visual.addTab(results,"Acquired images / k-space")
+        self.comparison=Comparison(self.history);self.compare_tab=self.visual.addTab(self.comparison,"Compare A/B")
         for w in (self.echo,self.result_coil,self.mag_window,self.result_map,self.kspace_view):
             (w.currentIndexChanged if isinstance(w,QtWidgets.QComboBox) else w.valueChanged).connect(self._draw_result)
         self.result_slice.valueChanged.connect(self._slice_changed)
@@ -381,7 +440,8 @@ class MainWindow(QtWidgets.QMainWindow):
         res=self._form_tab("Resolution / Geometry")
         for name,label,defaults,limits in [("fov_mm","FOV (x/y/z, mm)",(256,256,256),(.1,1000)),
             ("matrix","Matrix (x/y/z)",(64,64,64),(1,512)),
-            ("center_mm","FOV centre (x/y/z, mm)",(0,0,0),(-1000,1000))]:
+            ("center_mm","FOV centre (scanner x/y/z, mm)",(0,0,0),(-1000,1000)),
+            ("orientation_deg","Angulation (extrinsic X/Y/Z, °)",(0,0,0),(-180,180))]:
             w=QtWidgets.QWidget(); horizontal=QtWidgets.QHBoxLayout(w); horizontal.setContentsMargins(0,0,0,0)
             ws=[]
             for i,x in enumerate(defaults):
@@ -393,7 +453,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resolution=QtWidgets.QLabel(); res.addRow("Voxel size (mm)",self.resolution)
         self.resources=QtWidgets.QLabel(); self.resources.setWordWrap(True); res.addRow("Estimated resources",self.resources)
         self.margin=spin(0,100,20,5,1); res.addRow("Localizer margin per side (mm)",self.margin)
-        res.addRow("Orientation",QtWidgets.QLabel("Scanner axes aligned · Nz=1 selects axial 2D"))
+        res.addRow("Orientation",QtWidgets.QLabel("Logical read/phase/slice axes; Nz=1 selects an oriented 2D slice"))
         self.slice_info=QtWidgets.QLabel(); self.slice_info.setWordWrap(True); res.addRow("Slice / slab",self.slice_info)
 
         adjustments=self._form_tab("Adjustments / Shim")
@@ -428,8 +488,17 @@ class MainWindow(QtWidgets.QMainWindow):
         artifacts.addRow(QtWidgets.QLabel("Truncation is retrospective zero-fill; nominal scan time unchanged. Ghost phase is a controlled line error."))
 
         compute=self._form_tab("Simulation / Compute")
-        engine=QtWidgets.QComboBox(); engine.addItems(["Bloch","Analytical"])
+        engine=QtWidgets.QComboBox(); engine.addItems(["Bloch","Analytical",AI_ENGINE])
         self._add(compute,self.hwidgets,"simulation_engine","Acquisition engine",engine)
+        self._add(compute,self.hwidgets,"ai_preview_matrix","AI preview max matrix axis (0=full)",integer(0,512,96))
+        self._add(compute,self.hwidgets,"ai_preview_supersampling","AI preview subvoxel samples (0=unchanged)",integer(0,4,1))
+        for key,label in (("pcfm_code_path","PCFM local model.py"),("pcfm_checkpoint","PCFM local model.safetensors")):
+            field=QtWidgets.QLineEdit();row=QtWidgets.QHBoxLayout();row.addWidget(field)
+            pick=QtWidgets.QPushButton("Browse…");row.addWidget(pick)
+            pick.clicked.connect(lambda checked=False,w=field,k=key:self._pick_pcfm(w,k))
+            self.hwidgets[key]=field;field.editingFinished.connect(self._settings_changed);compute.addRow(label,row)
+        self.ai_note=QtWidgets.QLabel("Experimental AI preview: reduced matrix + Bloch; PCFM only when explicitly configured and passing complex-signal checks. No validated model acceleration yet.")
+        self.ai_note.setWordWrap(True);compute.addRow(self.ai_note)
         encoding=QtWidgets.QComboBox();encoding.addItems(["Steady-state FFT","Direct"])
         self._add(compute,self.hwidgets,"bloch_encoding","Bloch encoding",encoding)
         self._add(compute,self.hwidgets,"bloch_readout_nodes","Max readout interpolation nodes",integer(2,65,17))
@@ -459,15 +528,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.split.setSizes([620,310])
 
         self._build_scene()
+        self.sphere.SetVisibility(False);self.fat_actor.SetVisibility(False)
         self.bore_check.toggled.connect(self._visibility); self.coil_check.toggled.connect(self._visibility)
         self.label_check.toggled.connect(self._visibility); self.fov_check.toggled.connect(self._visibility)
         self.channel.currentIndexChanged.connect(self._visibility); self.opacity.valueChanged.connect(self._visibility)
         self._busy=False
         self._apply_protocol(Protocol())
-        self._reset_camera()
+        self._workflow_update();self._reset_camera()
         self.cancel_scan_button=QtWidgets.QPushButton("Cancel scan"); self.cancel_scan_button.clicked.connect(self._cancel_scan)
         self.statusBar().addPermanentWidget(self.cancel_scan_button); self.cancel_scan_button.hide()
-        self.statusBar().showMessage("Bloch acquisition selected. Choose a protocol preset or open Pulseq workbench.")
+        self.statusBar().showMessage("Register a patient or teaching ID to start.")
 
     def _form_tab(self,title):
         w=QtWidgets.QWidget(); f=QtWidgets.QFormLayout(w); f.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -479,7 +549,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif isinstance(w,QtWidgets.QComboBox): w.currentIndexChanged.connect(self._settings_changed)
         else: w.valueChanged.connect(self._settings_changed)
 
-    def _hardware(self): return Hardware(**{k:(w.currentText() if isinstance(w,QtWidgets.QComboBox) else w.value()) for k,w in self.hwidgets.items()})
+    def _hardware(self): return Hardware(**{k:(w.currentText() if isinstance(w,QtWidgets.QComboBox) else w.text() if isinstance(w,QtWidgets.QLineEdit) else w.value()) for k,w in self.hwidgets.items()})
 
     def _protocol(self):
         d={}
@@ -514,10 +584,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _apply_selected_preset(self):
         try:
             name=self.preset_select.currentText(); h=self._hardware()
-            q=adapt_protocol(self._protocol(),h,name,keep_geometry=False)
+            q=adapt_protocol(self._protocol(),h,name,keep_geometry=self.localizer_ready)
             self.current_preset=name
             if q.family!="GRE":
-                self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+                self._require_bloch()
                 if q.family=="MP2RAGE":self.hwidgets["bloch_encoding"].setCurrentText("Steady-state FFT")
                 if q.family=="Spin Echo":self.hwidgets["bloch_decay"].setCurrentText("Intrinsic T2")
                 else:self.hwidgets["bloch_decay"].setCurrentText("Effective T2*")
@@ -574,8 +644,8 @@ class MainWindow(QtWidgets.QMainWindow):
             mode="2D" if p.is_2d else "3D"
             self.info.setText(f"{h.b0_t:g} T · {h.nucleus} · 16 Rx\n{p.name} · {mode} {p.family}\n{h.simulation_engine} · {len(p.te_ms)} image echo(es)")
             self.contrast_note.setText("MP2RAGE: two partition-encoded GRE trains per inversion; UNI from complex INV1/INV2." if p.family=="MP2RAGE" else "Single-shot GRE-EPI; TE at central ky; line times vary; phase-order setting ignored." if p.family=="EPI" else "Finite excitation/refocusing; use intrinsic T2 or sampled isochromats." if p.family=="Spin Echo" else "Gradient echo; SWI/QSM presets acquire complex source images, not final SWI/QSM maps.")
-            self.acquisition_mode.setText("2D single-shot EPI · bipolar readouts" if p.family=="EPI" else ("2D Cartesian · x read · y phase · selective axial slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition"))
-            profile="finite RF Bloch profile" if h.simulation_engine=="Bloch" else "ideal top-hat excitation"
+            self.acquisition_mode.setText("2D single-shot EPI · bipolar readouts" if p.family=="EPI" else ("2D Cartesian · read · phase · selective oriented slab" if p.is_2d else "3D Cartesian · x read · y phase · z partition"))
+            profile="finite RF Bloch profile" if h.simulation_engine in ("Bloch",AI_ENGINE) else "ideal top-hat excitation"
             self.slice_info.setText(f"Nominal {p.fov_mm[2]:g} mm slice · Gslice {t['slice_gradient_mt_m']:.2f} mT/m · {profile}" if p.is_2d else f"{p.fov_mm[2]:g} mm volume · {p.matrix[2]} partitions · nonselective RF")
             if self.imported is None or self.scanner.phantom.kind=="pd_volume":
                 try:
@@ -586,7 +656,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.prescan_signature is not None and self.prescan_signature!=self._prescan_key(p,h):
                 self.prescan_status.setText("Prescan stale — geometry or field changed.");self.prescan_status.setStyleSheet("color:#ffc57a")
             self.freq.setText(f"{h.larmor_hz/1e6:.6f} / {t['rf_carrier_hz']/1e6:.6f} MHz")
-            if h.simulation_engine=="Bloch":
+            if h.simulation_engine in ("Bloch",AI_ENGINE):
                 work=estimate_work(p,h,self.scanner)
                 self.scan_time.setText(estimate+(" · inversion cycles; excludes prescan" if p.family=="MP2RAGE" else " · includes dummy TRs; excludes prescan"))
                 self.work_info.setText((f"MP2RAGE · ≤ {work['spin_upper']:,} spins · bounded partition interpolation + 3D FFT; ideal inversion and spoiling." if p.family=="MP2RAGE" else f"Steady-state FFT · ≤ {work['spin_upper']:,} spins · {h.bloch_readout_nodes} max temporal nodes per echo; ideal transverse reset, no dummy-scan transients." if h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo","MP2RAGE") else f"Direct ADC · ≤ {work['spin_upper']:,} spins · {work['tr_count']:,} TRs · {work['adc_count']:,} ADC samples · ≤ {work['spin_adc_upper']:.3g} spin/sample contributions. Runtime depends on hardware."))
@@ -594,7 +664,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.scan_time.setText(estimate+" · nominal scanner time; analytical model assumes steady state")
                 self.work_info.setText("Analytical preview: finite RF shape, dummy scans, explicit spoiling and phase order are not simulated.")
             self.resolution.setText(" × ".join(f"{x:.3f}" for x in p.voxel_mm))
-            disk,ram=resource_estimate(p,self.scanner,h)
+            effective=preview_protocol(p,h.ai_preview_matrix) if h.simulation_engine==AI_ENGINE else p
+            disk,ram=resource_estimate(effective,self.scanner,preview_hardware(h) if h.simulation_engine==AI_ENGINE else h)
+            if h.simulation_engine==AI_ENGINE:
+                self.ai_note.setText(f"Experimental preview matrix {effective.matrix}; requested {p.matrix}. Subvoxels ×{preview_hardware(h).supersampling} per axis. "
+                    +("PCFM files configured; candidate forecasts must pass physical checks." if h.pcfm_code_path and h.pcfm_checkpoint else "No PCFM files selected; exact Bloch preview fallback."))
             self.resources.setText(f"Temporary disk: {disk/2**30:.2f} GiB · estimated working RAM: {ram/2**30:.2f} GiB (excluding GUI/OS)")
             r=t["rf"]
             sar=("Unavailable (inversion RF energy not modeled)" if p.family=="MP2RAGE" else "Unavailable (no absorption calibration)") if r["sar_w_kg"] is None else f"{r['sar_w_kg']:.5g} W/kg (calibrated average)"
@@ -602,7 +676,7 @@ class MainWindow(QtWidgets.QMainWindow):
             message="; ".join(t["errors"]) if t["errors"] else f"Timing valid (continuous model) · minimum TR {t['min_tr_ms']:.2f} ms · Gread {t['readout_mt_m']:.2f} mT/m"
             warning=coverage_warning(p,self.scanner,h) if self.imported is None or self.scanner.phantom.kind=="pd_volume" else ""
             if p.family=="MP2RAGE":warning+=("\n" if warning else "")+"MP2RAGE: ideal inversion, periodic cycle and perfect transverse reset. Timeline displays a representative GRE kernel, not the complete inversion cycle."
-            if h.simulation_engine=="Bloch" and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
+            if h.simulation_engine in ("Bloch",AI_ENGINE) and h.bloch_encoding=="Steady-state FFT" and p.family in ("GRE","Spin Echo"):
                 warning+=("\n" if warning else "")+"FFT Bloch assumes periodic steady state and complete transverse reset; ignores dummy scans and imperfect spoiling."
             if p.family=="Spin Echo" and h.bloch_decay=="Effective T2*":
                 warning+=("\n" if warning else "")+"SE: effective T2* is irreversible; use Intrinsic T2 or Isochromats to model refocusing."
@@ -684,11 +758,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fov_actor=None
 
     def _update_fov(self,p):
-        bounds=tuple(v for c,f in zip(p.center_mm,p.fov_mm) for v in (c-f/2,c+f/2))
+        bounds=tuple(v for f in p.fov_mm for v in (-f/2,f/2))
+        mesh=pv.Box(bounds=bounds);mesh.points=mesh.points@rotation(p).T+np.asarray(p.center_mm)
         if self.fov_actor is not None:self.plotter.remove_actor(self.fov_actor,reset_camera=False,render=False)
-        self.fov_actor=self.plotter.add_mesh(pv.Box(bounds=bounds),style="wireframe",color=ACC,
+        self.fov_actor=self.plotter.add_mesh(mesh,style="wireframe",color=ACC,
             line_width=2,opacity=.65,reset_camera=False,render=False)
-        self.fov_actor.SetVisibility(self.fov_check.isChecked()); self.plotter.render()
+        self.fov_actor.SetVisibility(self.fov_check.isChecked() and self.localizer_ready); self.plotter.render()
 
     def _reset_camera(self):
         self.plotter.camera_position=[(600,-750,450),(0,0,0),(0,0,1)]
@@ -701,7 +776,7 @@ class MainWindow(QtWidgets.QMainWindow):
             a.GetProperty().SetColor(*((1.,.85,.3) if self.channel.currentIndex()==i+1 else (.85,.57,.28)))
             a.GetProperty().SetOpacity(1 if self.channel.currentIndex() in (0,i+1) else .25)
         self.labels.SetVisibility(self.coil_check.isChecked() and self.label_check.isChecked())
-        if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked())
+        if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked() and self.localizer_ready)
         alpha=self.opacity.value()/100; self.sphere.GetProperty().SetOpacity(alpha)
         self.fat_actor.GetProperty().SetOpacity(min(1.,alpha+.3))
         for actor,relative in self.brain_actors:actor.GetProperty().SetOpacity(min(1.,alpha*relative))
@@ -734,7 +809,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return np.asarray(d.bounds).reshape(3,2)
 
     def _refresh_views(self,*args):
-        if self._busy:return
+        if self._busy or not self.localizer_ready:return
         try:p=self._protocol()
         except Exception:return
         bounds=self._bounds()
@@ -742,12 +817,18 @@ class MainWindow(QtWidgets.QMainWindow):
             # Display horizontal then vertical axes; all views use scanner millimetres.
             u,v={0:(1,2),1:(0,2),2:(0,1)}[axis]
             c=np.asarray(p.center_mm); f=np.asarray(p.fov_mm)
-            lo=np.minimum(bounds[:,0],c-f/2)-10; hi=np.maximum(bounds[:,1],c+f/2)+10
+            corners=fov_corners(p);pad=max(15,.10*max(p.fov_mm));lo=np.minimum(bounds[:,0],corners.min(axis=0))-pad; hi=np.maximum(bounds[:,1],corners.max(axis=0))+pad
             a=np.linspace(lo[u],hi[u],180); b=np.linspace(lo[v],hi[v],180)
             aa,bb=np.meshgrid(a,b); xyz=np.zeros((*aa.shape,3))
             xyz[...,axis]=w.value(); xyz[...,u]=aa; xyz[...,v]=bb
-            fig.clear(); ax=fig.add_subplot(111); style_axis(ax,f"{title} · {w.value():.1f} mm · geometric localizer")
-            if self.imported is None:
+            fig.clear(); ax=fig.add_subplot(111)
+            scout=self.scouts.get(axis)
+            is_scout=scout is not None and abs(w.value()-scout[2])<.05
+            style_axis(ax,f"{title} · {w.value():.1f} mm · "+("Bloch scout" if is_scout else "anatomical planning reference"))
+            if is_scout:
+                image,extent,_=scout
+                ax.imshow(image.T,origin="lower",extent=extent,cmap="gray",vmin=0,vmax=max(float(image.max()),1e-12))
+            elif self.imported is None:
                 labels=self.scanner.phantom.tissue_labels(xyz*1e-3)
                 values=np.choose(labels,[0.,.65,1.,.48,.76])
                 ax.imshow(values,origin="lower",extent=[a[0],a[-1],b[0],b[-1]],cmap="gray",vmin=0,vmax=1)
@@ -764,8 +845,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 while j<len(lines):
                     n=lines[j]; pts=section.points[lines[j+1:j+1+n]]
                     ax.plot(pts[:,u],pts[:,v],color=FG,lw=1); j+=n+1
-            if abs(w.value()-c[axis])<=f[axis]/2:
-                ax.add_patch(Rectangle((c[u]-f[u]/2,c[v]-f[v]/2),f[u],f[v],fill=False,edgecolor=ACC,lw=1.3,ls="--"))
+            self._draw_fov_overlay(axis,ax,p)
             ax.axvline(self.planning[u][3].value(),color="#bbd08a",lw=.6,alpha=.7)
             ax.axhline(self.planning[v][3].value(),color="#bbd08a",lw=.6,alpha=.7)
             ax.set(xlim=(lo[u],hi[u]),ylim=(lo[v],hi[v]),aspect="equal",
@@ -773,23 +853,117 @@ class MainWindow(QtWidgets.QMainWindow):
             ax.xaxis.label.set_color(FG); ax.yaxis.label.set_color(FG); ax.xaxis.label.set_size(8); ax.yaxis.label.set_size(8)
             cv.draw_idle()
 
-    def _localizer(self):
+    def _workflow_update(self):
+        registered=self.patient is not None;loaded=self.patient_loaded;ready=self.localizer_ready
+        self.patient_info.setText(("Patient: "+self.patient["id"]+" · "+self.patient["exam"]) if registered else "No patient registered")
+        self.load_patient_button.setEnabled(registered);self.demo_button.setEnabled(registered)
+        self.localizer_button.setEnabled(loaded);self.scan_button.setEnabled(ready and (self.imported is None or self.scanner.phantom.kind=="pd_volume"))
+        self.geometry_lock.setEnabled(ready);self.fit_button.setEnabled(ready);self.reset_angle.setEnabled(ready);self.follow_fov.setEnabled(ready)
+        for pane in self.planning_panes.values():pane.setVisible(ready)
+        self.plan_rows[1].setVisible(ready)
+        if self.fov_actor is not None:self.fov_actor.SetVisibility(self.fov_check.isChecked() and ready)
+        self.workflow_label.setText("4 · Drag FOV centre, edges, corners or rotation handle. Click outside to navigate; wheel changes slice." if ready else "3 · Run localizer to reveal planning planes." if loaded else "2 · Place patient in scanner (load phantom or PD maps)." if registered else "1 · Register patient / teaching case.")
+        if ready and not getattr(self,"_previous_planning_ready",False):
+            self.plan_split.setSizes([300,300])
+            for w in self.plan_rows:w.setSizes([600,600])
+        self._previous_planning_ready=ready
+        self.plotter.render()
+
+    def _patient_dialog(self):
+        if self.worker or self.export_worker:return
+        d=QtWidgets.QDialog(self);d.setWindowTitle("Register patient / teaching case")
+        form=QtWidgets.QFormLayout(d)
+        ident=QtWidgets.QLineEdit(self.patient["id"] if self.patient else "Demo-001")
+        exam=QtWidgets.QLineEdit(self.patient["exam"] if self.patient else "Brain")
+        age=QtWidgets.QSpinBox();age.setRange(0,120);age.setSpecialValueText("Not specified")
+        if self.patient:age.setValue(self.patient.get("age",0))
+        note=QtWidgets.QLabel("Use a pseudonymous case ID. These details stay in the local session; no patient metadata is embedded in MRI exports.")
+        note.setWordWrap(True);form.addRow(note);form.addRow("Case ID",ident);form.addRow("Exam / region",exam);form.addRow("Age (optional)",age)
+        buttons=QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok|QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);form.addRow(buttons)
+        if d.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
+        if not ident.text().strip():self._error("Patient registration","Case ID is required.");return
+        new=dict(id=ident.text().strip(),exam=exam.text().strip() or "MRI",age=age.value())
+        self.patient=new;self.patient_loaded=False;self.localizer_ready=False;self._retain_saved_geometry=False;self.scouts={}
+        if self.import_actor is not None:self.plotter.remove_actor(self.import_actor,reset_camera=False)
+        self.import_actor=self.imported=None;self._clear_brain();self.sphere.SetVisibility(False);self.fat_actor.SetVisibility(False)
+        self.model_info.setText("Scanner empty");self.prescan_signature=None
+        self._workflow_update();self.visual.setCurrentIndex(0)
+        self.side_status.setText("Patient registered. Place phantom / MRI maps in scanner.")
+
+    def _patient_placed(self):
+        self.patient_loaded=True;self.localizer_ready=False;self._retain_saved_geometry=False;self.scouts={};self.prescan_signature=None
+        self._workflow_update();self.visual.setCurrentIndex(0)
+        self.side_status.setText("Patient placed in scanner. Run a three-plane localizer.")
+
+    def _place_demo(self):
+        if self.patient is not None:self._load_builtin("sphere",35.)
+
+    def _reset_orientation(self):
+        if self.localizer_ready:self._apply_protocol(replace(self._protocol(),orientation_deg=(0.,0.,0.)))
+
+    def _fit_fov(self):
+        if not self.patient_loaded:return
+        bounds=self._bounds(foreground=True);p=self._protocol()
+        center=bounds.mean(axis=1)
+        # Fit the oriented box around the anatomy; preserve 2D thickness/plane.
+        q=replace(p,center_mm=tuple(center))
+        ob=oriented_bounds(q,bounds)
+        fov=np.maximum(5,np.ceil((np.ptp(ob,axis=1)+2*self.margin.value())/5)*5)
+        if p.is_2d:
+            fov[2]=p.fov_mm[2]
+            normal=rotation(p)[:,2];center+=normal*((np.asarray(p.center_mm)-center)@normal)
+        self._apply_protocol(replace(p,fov_mm=tuple(fov),center_mm=tuple(center)))
+        self._busy=True
         try:
-            bounds=self._bounds(foreground=True); p=self._protocol()
-            center=bounds.mean(axis=1); fov=np.maximum(5,np.ceil((np.ptp(bounds,axis=1)+2*self.margin.value())/5)*5)
-            if p.is_2d:
-                fov[2]=p.fov_mm[2]; center[2]=p.center_mm[2]
-            p.fov_mm=tuple(fov); p.center_mm=tuple(center)
-            self._apply_protocol(p)
-            self._busy=True
-            try:
-                for axis,(_,_,_,w) in self.planning.items():w.setValue(center[axis])
-            finally:self._busy=False
-            self._refresh_views(); self.visual.setCurrentIndex(0)
-            self.side_status.setText("Geometric localizer complete. FOV fitted to model bounds plus margin.")
+            for axis,(_,_,_,w) in self.planning.items():w.setValue(center[axis])
+        finally:self._busy=False
+        self._refresh_views()
+
+    def _localizer(self):
+        if not self.patient_loaded or self.worker or self.export_worker:return
+        try:
+            bounds=self._bounds(foreground=True)
+            if self.imported is not None and self.scanner.phantom.kind!="pd_volume":
+                self._localizer_complete({});self.side_status.setText("Planning-only phantom: geometric localizer (no MR signal model).");return
+            self.progress.setValue(0);self.side_status.setText("Running three low-resolution Bloch scout acquisitions…")
+            self.settings.setEnabled(False);self.sidebar.setEnabled(False)
+            self.cancel_scan_button.setEnabled(True);self.cancel_scan_button.show()
+            self.worker=ScoutThread(bounds,self.margin.value(),self._hardware(),self.scanner,self)
+            self.worker.progress.connect(self.progress.setValue)
+            self.worker.completed.connect(self._localizer_complete)
+            self.worker.failed.connect(lambda msg:self._error("Localizer failed",msg))
+            self.worker.cancelled.connect(lambda:self.side_status.setText("Localizer cancelled; previous planning state retained."))
+            self.worker.finished.connect(self._scan_finished);self.worker.start()
         except Exception as exc:self._error("Localizer",exc)
 
+    def _localizer_complete(self,scouts):
+        first=not self.localizer_ready
+        self.scouts=scouts;self.localizer_ready=True
+        self._workflow_update()
+        if first and not self._retain_saved_geometry:self._fit_fov()
+        else:self._settings_changed()
+        self._retain_saved_geometry=False
+        if scouts:
+            self._busy=True
+            try:
+                for axis,(_,_,_,w) in self.planning.items():w.setValue(scouts[axis][2])
+            finally:self._busy=False
+            self._refresh_views()
+        self.progress.setValue(100);self.visual.setCurrentIndex(0)
+        self.side_status.setText("Localizer complete · drag FOV to plan acquisition." if scouts else "Geometric planning localizer complete.")
+
+    def _pick_pcfm(self,w,key):
+        suffix="Python source (*.py)" if key=="pcfm_code_path" else "SafeTensors (*.safetensors)"
+        name,_=QtWidgets.QFileDialog.getOpenFileName(self,"Select trusted local PCFM file",w.text(),suffix)
+        if name:w.setText(name);self._settings_changed()
+
+    def _require_bloch(self):
+        if self.hwidgets["simulation_engine"].currentText()=="Analytical":
+            self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+
     def _import_phantom(self):
+        if self.patient is None:return
         presets=Path(__file__).resolve().parents[1]/"phantoms"
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load phantom or 3D volume",str(presets),
             "All supported (*.json *.nii *.nii.gz *.stl *.obj *.ply *.vtp *.vtk);;Quantitative built-in phantom (*.json);;NIfTI (*.nii *.nii.gz);;Meshes (*.stl *.obj *.ply *.vtp *.vtk)")
@@ -842,9 +1016,9 @@ class MainWindow(QtWidgets.QMainWindow):
             src=[dict(parameter=k,path=w.text().strip(),unit=u.currentText()) for k,w,u in entries if w.text().strip()]
             q=PDVolume.from_model(self.imported,*relaxation_defaults(self._hardware().b0_t)).with_relaxation_maps(self.imported,src,self._hardware().b0_t)
             self.scanner=replace(self.scanner,phantom=q)
-            self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+            self._require_bloch()
             self.model_info.setText(f"{self.imported.name}\nPD + quantitative relaxation maps · valid PD coverage {100*q.valid_pd_fraction:.1f}%")
-            self._settings_changed()
+            self._patient_placed();self._settings_changed()
             self.side_status.setText("Voxelwise relaxation maps attached. Use measured field strength; source PD amplitude is normalized.")
         except Exception as exc:self._error("Quantitative maps",exc)
 
@@ -928,8 +1102,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.phantom_source=dict(source or {"kind":model.kind})
             self.scanner=replace(self.scanner,phantom=WaterSphere(inner_radius_m=.035))
             self.model_info.setText(f"{model.name}\n{model.description}\nPlanning only: tissue maps pending.")
+            self._patient_placed()
             self._settings_changed(); self.plotter.render()
-            self.side_status.setText("Model loaded locally. Run localizer to fit FOV.")
             QtWidgets.QApplication.restoreOverrideCursor()
             try:
                 proxy=restored_proxy if restore else self._choose_pd_proxy(model,source)
@@ -969,18 +1143,89 @@ class MainWindow(QtWidgets.QMainWindow):
             self.model_info.setText("Synthetic brain · fatty shell, gray/white matter and water ventricles")
         else:
             self.model_info.setText("Water Ø 160 mm · fat-like core Ø 70 mm" if radius else "Pure water sphere · Ø 160 mm")
+        self._patient_placed()
         self._settings_changed(); self.plotter.render()
-        self.side_status.setText("Quantitative built-in phantom loaded.")
+
+    def _draw_fov_overlay(self,axis,ax,p):
+        for artist in self.planning_overlays.get(axis,[]):
+            if artist.axes is ax:
+                try:artist.remove()
+                except ValueError:pass
+        u,v=AXES[axis];corners=fov_corners(p);q=corners[:,[u,v]]
+        hull=ConvexHull(q);outline=q[hull.vertices]
+        w=self.planning[axis][3].value(); intersects=corners[:,axis].min()-1e-5<=w<=corners[:,axis].max()+1e-5
+        poly=Polygon(outline,closed=True,facecolor=ACC,alpha=.07,edgecolor="none");ax.add_patch(poly)
+        border=Polygon(outline,closed=True,fill=False,edgecolor=ACC,lw=.8,linestyle="--",alpha=.7);ax.add_patch(border)
+        cut=slice_polygon(p,axis,w)
+        section=Polygon(cut if len(cut)>1 else [[0,0],[0,0]],closed=True,fill=False,edgecolor=ACC,lw=1.6,visible=len(cut)>1);ax.add_patch(section)
+        handles,rot=face_handles(p,axis)
+        h=np.array(list(handles.values())); dots=ax.plot(h[:,0],h[:,1],"s",ms=5,mfc="#d7f8ff",mec=ACC,lw=0,zorder=6)[0]
+        top=handles[(0,1)];stem=ax.plot([top[0],rot[0]],[top[1],rot[1]],color=ACC,lw=1,zorder=6)[0]
+        knob=ax.plot(*rot,"o",ms=6,color="#ffc57a",zorder=7)[0]
+        c=np.asarray(p.center_mm)[[u,v]];centre=ax.plot(*c,"+",ms=9,mew=1.4,color=ACC,zorder=7)[0]
+        self.planning_overlays[axis]=[poly,border,section,dots,stem,knob,centre]
 
     def _planning_click(self,event,axis):
-        if event.inaxes is None or event.xdata is None or event.ydata is None or event.button!=1:return
-        u,v={0:(1,2),1:(0,2),2:(0,1)}[axis]
+        if not self.localizer_ready or self.worker or event.inaxes is None or event.xdata is None or event.ydata is None or event.button!=1:return
+        p=self._protocol();point=np.array([event.xdata,event.ydata]);u,v=AXES[axis]
+        if getattr(event,"dblclick",False):
+            self.settings.setCurrentIndex(next(i for i in range(self.settings.count()) if self.settings.tabText(i)=="Resolution / Geometry"));return
+        handles,rot=face_handles(p,axis);trans=event.inaxes.transData
+        dist=lambda q:np.linalg.norm(trans.transform(q)-np.array([event.x,event.y]))
+        key=min(handles,key=lambda k:dist(handles[k]))
+        if dist(rot)<=11:mode="rotate"
+        elif dist(handles[key])<=10:mode=key
+        else:
+            c,b,dims=planar_box(p,axis);local=np.linalg.solve(b,point-c);half=np.asarray(p.fov_mm)[dims]/2
+            # Detect edges along their full length, not only midpoint handles.
+            mode=None
+            for i in (0,1):
+                sign=1 if local[i]>=0 else -1
+                edge=np.array(local);edge[i]=sign*half[i]
+                if abs(local[1-i])<=half[1-i] and dist(c+b@edge)<=8:
+                    m=[0,0];m[i]=sign;mode=tuple(m);break
+            if mode is None and np.all(np.abs(local)<=half):mode="move"
+        if mode is not None:
+            self._planning_drag=(axis,p,point,mode,event.inaxes)
+            return
         self._busy=True
         try:
-            self.planning[u][3].setValue(event.xdata)
-            self.planning[v][3].setValue(event.ydata)
+            self.planning[u][3].setValue(event.xdata);self.planning[v][3].setValue(event.ydata)
         finally:self._busy=False
         self._refresh_views()
+
+    def _planning_motion(self,event,axis):
+        state=self._planning_drag
+        if state is None or state[0]!=axis:return
+        _,p,start,mode,ax=state
+        if event.x is None or event.y is None:return
+        pos=ax.transData.inverted().transform((event.x,event.y))
+        q=edit_geometry(p,axis,pos,start,mode,self.geometry_lock.currentText())
+        self._busy=True
+        try:
+            for key in ("fov_mm","center_mm","matrix","orientation_deg"):
+                for widget,value in zip(self.pwidgets[key],getattr(q,key)):widget.setValue(value)
+            q=self._protocol()
+            self.resolution.setText(" × ".join(f"{x:.3f}" for x in q.voxel_mm))
+        finally:self._busy=False
+        for a,(_,fig,cv,_) in self.planning.items():
+            if fig.axes:self._draw_fov_overlay(a,fig.axes[0],q);cv.draw_idle()
+        if time.monotonic()-self._last_drag_render>.05:
+            self._update_fov(q);self._last_drag_render=time.monotonic()
+
+    def _planning_release(self,event,axis):
+        if self._planning_drag is None or self._planning_drag[0]!=axis:return
+        self._planning_drag=None
+        if self.follow_fov.isChecked():
+            self._busy=True
+            try:
+                for a,(_,_,_,w) in self.planning.items():w.setValue(self._protocol().center_mm[a])
+            finally:self._busy=False
+        self._settings_changed()
+
+    def _planning_scroll(self,event,axis):
+        if not self.localizer_ready or self._planning_drag is not None:return
+        w=self.planning[axis][3];w.setValue(w.value()+event.step*w.singleStep())
 
     def _load_protocol(self):
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Load protocol","","MRI Digital Twin protocol (*.json)")
@@ -989,7 +1234,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 p=load_protocol(path)
                 self.current_preset=next((x for x in sorted(PRESET_NAMES,key=len,reverse=True) if p.name.startswith(x)),p.family if p.family!="GRE" else "ME-GRE")
                 self.preset_select.setCurrentText(self.current_preset)
-                if p.family!="GRE":self.hwidgets["simulation_engine"].setCurrentText("Bloch")
+                if p.family!="GRE":self._require_bloch()
                 self._apply_protocol(p); self.side_status.setText("Protocol loaded.")
             except Exception as exc:self._error("Protocol load",exc)
 
@@ -1002,6 +1247,7 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception as exc:self._error("Protocol save",exc)
 
     def _save_session(self):
+        if not self.patient_loaded:self._error("Save configuration","Place a patient or phantom first.");return
         path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Save complete configuration","MRI_session.json","MRI session (*.json)")
         if not path:return
         try:
@@ -1021,7 +1267,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 margin=self.margin.value(),camera=[list(x) for x in self.plotter.camera_position],
                 settings_tab=self.settings.currentIndex(),split=self.split.sizes(),pulseq=self.pulseq_state,
                 main_split=self.main_split.sizes(),plan_split=self.plan_split.sizes(),plan_rows=[w.sizes() for w in self.plan_rows],
-                sequence_split=self.sequence_split.sizes())
+                sequence_split=self.sequence_split.sizes(),localizer_ready=self.localizer_ready,geometry_lock=self.geometry_lock.currentText())
             write_session(Path(path).with_suffix(".json"),self._protocol(),self._hardware(),spec,view,self.current_preset,self.auto_field.isChecked())
             self.side_status.setText("Complete configuration saved (source phantom referenced, no acquisition data).")
         except Exception as exc:self._error("Save configuration",exc)
@@ -1036,7 +1282,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 x=getattr(h,key)
                 if isinstance(w,QtWidgets.QComboBox):
                     if w.findText(x)<0:raise ValueError(f"Unknown setting {key}: {x}")
-                elif not w.minimum()<=x<=w.maximum():raise ValueError(f"Hardware setting {key} out of range.")
+                elif not isinstance(w,QtWidgets.QLineEdit) and not w.minimum()<=x<=w.maximum():raise ValueError(f"Hardware setting {key} out of range.")
             self._busy=True
             try:
                 self._last_field=h.b0_t
@@ -1044,9 +1290,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 for key,w in self.hwidgets.items():
                     x=getattr(h,key)
                     if isinstance(w,QtWidgets.QComboBox):w.setCurrentText(x)
+                    elif isinstance(w,QtWidgets.QLineEdit):w.setText(x)
                     else:w.setValue(x)
                 self.current_preset=preset; self.preset_select.setCurrentText(preset);self.pulseq_state=view.get("pulseq")
                 self._calibration_identity=None
+                self.patient=dict(id="Restored case",exam="MRI",age=0)
                 if spec["kind"] in ("sphere","brain"):self._load_builtin(spec["kind"],float(spec.get("radius_mm",0)))
                 else:
                     loader=(lambda:load_nifti(spec["path"],spec.get("frame"))) if spec["kind"]=="volume" else (lambda:load_mesh(spec["path"],spec["unit"]))
@@ -1066,11 +1314,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     if key in view:w.setSizes(view[key])
                 for w,sizes in zip(self.plan_rows,view.get("plan_rows",[])):w.setSizes(sizes)
             finally:self._busy=False
+            self.localizer_ready=False;self._retain_saved_geometry=True;self.geometry_lock.setCurrentText(view.get("geometry_lock","Lock matrix"));self._workflow_update()
             self._settings_changed();self._visibility();self.visual.setCurrentIndex(0)
-            self.side_status.setText("Complete configuration restored; previous scan results are not part of the session.")
+            self.side_status.setText("Configuration restored; run localizer. Scout images and scan history are not embedded.")
         except Exception as exc:self._error("Load configuration",exc)
 
     def _pulseq_workbench(self):
+        if not self.patient_loaded:self._error("Pulseq","Place a patient or phantom first.");return
         if self.imported is not None and self.scanner.phantom.kind!="pd_volume":
             self._error("Pulseq","Use a scannable phantom first.");return
         try:
@@ -1080,7 +1330,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:self._error("Pulseq workbench",exc)
 
     def _prescan_key(self,p,h):
-        return (id(self.scanner.phantom),p.fov_mm,p.center_mm,p.matrix,h.b0_t,h.nucleus,h.carrier_offset_hz,h.uniform_b0_offset_hz,h.shim_mode,
+        return (id(self.scanner.phantom),p.fov_mm,p.center_mm,p.orientation_deg,p.matrix,h.b0_t,h.nucleus,h.carrier_offset_hz,h.uniform_b0_offset_hz,h.shim_mode,
             tuple(getattr(h,k) for k in ("b0_x_ppm","b0_y_ppm","b0_z_ppm","b0_z2_ppm","b0_xy_ppm","b0_local_ppm","shim_zero_ppm","shim_x_ppm","shim_y_ppm","shim_z_ppm","shim_z2_ppm","shim_xy_ppm","b1_scale","b1_x_pct")))
 
     def _prescan_write(self,values):
@@ -1131,17 +1381,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _scan(self):
         if self.worker is not None or self.export_worker is not None:return
+        if not self.localizer_ready:self._error("Scan planning","Register, place patient and run localizer first.");return
         try:
             if self.imported is not None and self.scanner.phantom.kind!="pd_volume":raise ValueError("Planning-only model. Reload a NIfTI and choose relative PD proxy, or load a built-in quantitative phantom.")
-            p,h=self._protocol(),self._hardware(); t=validate_preview(p,h,self.scanner)
+            p,h=self._protocol(),self._hardware(); effective=preview_protocol(p,h.ai_preview_matrix) if h.simulation_engine==AI_ENGINE else p
+            eh=preview_hardware(h) if h.simulation_engine==AI_ENGINE else h
+            t=validate_preview(effective,eh,self.scanner)
             if self.prescan_signature is not None and self.prescan_signature!=self._prescan_key(p,h):
                 answer=QtWidgets.QMessageBox.question(self,"Prescan changed","FOV or field settings changed since prescan. Scan with current settings anyway?")
                 if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
             if t["coverage_warning"]:
                 answer=QtWidgets.QMessageBox.warning(self,"FOV coverage",t["coverage_warning"]+"\n\nProceed with scan?",QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.Yes)
                 if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
-            if h.simulation_engine=="Bloch":
-                work=estimate_work(p,h,self.scanner)
+            if h.simulation_engine in ("Bloch",AI_ENGINE):
+                work=estimate_work(effective,eh,self.scanner)
                 if (h.bloch_encoding=="Direct" or p.family=="EPI") and work["spin_adc_upper"]>1e9:
                     answer=QtWidgets.QMessageBox.question(self,"Computationally intensive Bloch scan",
                         f"Up to {work['spin_upper']:,} spins and {work['spin_adc_upper']:.3g} spin/sample contributions before 16-channel summation. "
@@ -1150,9 +1403,19 @@ class MainWindow(QtWidgets.QMainWindow):
                         QtWidgets.QMessageBox.StandardButton.Yes|QtWidgets.QMessageBox.StandardButton.No,QtWidgets.QMessageBox.StandardButton.No)
                     if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
         except Exception as exc:self._error("Cannot scan",exc);return
+        if h.simulation_engine==AI_ENGINE and h.pcfm_code_path and h.pcfm_checkpoint:
+            code=Path(h.pcfm_code_path).expanduser()
+            if code.is_file():
+                identity=(str(code.resolve()),code.stat().st_mtime_ns)
+                if self._trusted_pcfm!=identity:
+                    confirm=QtWidgets.QMessageBox.question(self,"Trust local PCFM source?",
+                        "PCFM model.py is executable Python from a third-party project. Only continue if you downloaded and trust the official SCCH source. Otherwise the scan will use the Bloch preview without AI.")
+                    if confirm==QtWidgets.QMessageBox.StandardButton.Yes:self._trusted_pcfm=identity
+                    else:h=replace(h,pcfm_code_path="<disabled for this acquisition>",pcfm_checkpoint="<disabled>")
         self.progress.setValue(0); self.side_status.setText(f"Simulating {h.simulation_engine} {p.family}…")
         self.cancel_scan_button.setEnabled(True); self.cancel_scan_button.show()
         self.settings.setEnabled(False); self.sidebar.setEnabled(False)
+        self._scan_started=time.monotonic()
         self.worker=ScanThread(p,h,self.scanner,self)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.completed.connect(self._scan_complete)
@@ -1161,7 +1424,46 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker.finished.connect(self._scan_finished); self.worker.start()
 
     def _scan_complete(self,result):
-        old=self.result
+        entry,evicted=self.history.add(result,max(0.,time.monotonic()-self._scan_started) if self._scan_started else 0.,self.patient["id"] if self.patient else "Unregistered")
+        self._activate_result(result)
+        for e in evicted:self.comparison.remove(e.id);e.result.close()
+        self._refresh_history()
+        if self.comparison.panes["Left"].entry is None:self.comparison.assign("Left",entry.id)
+        elif self.comparison.panes["Right"].entry is None:self.comparison.assign("Right",entry.id)
+        ai=entry.metadata.get("ai_assisted")
+        if ai:self.side_status.setText(f"AI preview · matrix {ai['preview_matrix']} · {ai.get('status','Bloch fallback')} · {ai.get('accepted',0)} accepted PCFM trajectories. "+ai.get("detail",""))
+
+    def _refresh_history(self):
+        self.history_list.clear()
+        for e in self.history.entries:
+            item=QtWidgets.QListWidgetItem(e.label)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole,e.id)
+            item.setToolTip(f"{e.patient} · {e.label} · {e.seconds:.1f} s runtime · {e.metadata['engine']}")
+            self.history_list.addItem(item)
+
+    def _history_open(self,item):
+        if self.worker or self.export_worker:return
+        e=self.history.get(item.data(QtCore.Qt.ItemDataRole.UserRole))
+        if e:self._activate_result(e.result)
+
+    def _open_compare(self):
+        self.visual.setCurrentIndex(self.compare_tab);self.comparison.draw()
+
+    def _history_remove(self):
+        if self.worker or self.export_worker:return
+        item=self.history_list.currentItem()
+        if item is None:return
+        e=self.history.get(item.data(QtCore.Qt.ItemDataRole.UserRole))
+        if e is None:return
+        self.comparison.remove(e.id);self.history.entries.remove(e)
+        if self.result is e.result:
+            self.result=None;self._result_layout=None
+            self.result_fig.clear();self.result_canvas.draw_idle()
+            self.export_button.setEnabled(False);self.process_button.setEnabled(False)
+            if self.history.entries:self._activate_result(self.history.entries[0].result)
+        e.result.close();self._refresh_history()
+
+    def _activate_result(self,result):
         self._result_updating=True
         try:
             self.result=result
@@ -1171,6 +1473,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.result_mode="overview"
             for key,b in self.result_buttons.items():b.setChecked(key=="overview")
             self.result_plane.setEnabled(shape[2]>1)
+            meta=json.loads(str(result["metadata"]));ori=meta["protocol"].get("orientation_deg",(0,0,0))
+            self.result_hint.setText("Oblique acquisition: view names refer to logical read/phase/slice axes. Drag crosshair; scroll changes slice." if any(ori) else "Click panel to enlarge. Drag crosshair to navigate; wheel changes slice.")
             if shape[2]==1:self.result_plane.setCurrentIndex(0)
             pd_label="Relative PD proxy"
             pd_index=self.result_map.findText(pd_label)
@@ -1201,7 +1505,7 @@ class MainWindow(QtWidgets.QMainWindow):
         meta=json.loads(str(result["metadata"])); stats=meta["shim"]
         self.side_status.setText(f"Acquisition complete · {meta['engine']} · {meta['fft_backend']} · shim RMS {stats['pre_rms_hz']:.2f} → {stats['post_rms_hz']:.2f} Hz. Arbitrary signal units." + ("\nLarge B0 bin phase step; increase field bins for accuracy." if meta["max_bin_step_readout_phase_rad"]>.5 else "") + ("\nReadout interpolation bound is large; increase max readout nodes (or use Direct for GRE/SE)." if (meta.get("bloch") or {}).get("readout_interpolation_bound",0)>.02 else ""))
         self.visual.setCurrentIndex(1); self._draw_result()
-        if old is not None:old.close()
+
 
     def _cancel_scan(self):
         if self.worker is not None:
@@ -1210,7 +1514,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _scan_finished(self):
         worker=self.worker; self.worker=None; self.settings.setEnabled(True); self.sidebar.setEnabled(True)
-        self.cancel_scan_button.hide()
+        self.cancel_scan_button.hide();self._workflow_update()
         if worker:worker.deleteLater()
 
     def _plane(self):
@@ -1429,7 +1733,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self,event):
         if self.worker is not None or self.export_worker is not None:
             self.statusBar().showMessage("Wait for the current acquisition/export to finish."); event.ignore(); return
-        if self.result is not None:self.result.close(); self.result=None
+        self.comparison.clear();self.history.close();self.result=None
         self.plotter.close(); super().closeEvent(event)
 
 

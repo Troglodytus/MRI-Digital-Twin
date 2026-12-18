@@ -57,6 +57,10 @@ class Hardware:
     bloch_chunk_spins: int = 16384
     bloch_encoding: str = "Direct"
     bloch_readout_nodes: int = 17
+    ai_preview_matrix: int = 96  # largest axis, 0 keeps full resolution
+    ai_preview_supersampling: int = 1  # 0 preserves requested samples
+    pcfm_code_path: str = ""
+    pcfm_checkpoint: str = ""
 
     @property
     def gamma_hz_t(self):
@@ -109,6 +113,7 @@ class Protocol:
     mp_flip2_deg: float = 5.
     mp_inversion_efficiency: float = .96
     mp_inversion_ms: float = 10.
+    orientation_deg: tuple = (0.,0.,0.)  # extrinsic XYZ; scanner-world directions
 
     @property
     def is_2d(self):
@@ -129,13 +134,13 @@ class Protocol:
 
 
 def save_protocol(path, protocol):
-    Path(path).write_text(json.dumps({"schema": 6, "sequence": "MRI acquisition",
+    Path(path).write_text(json.dumps({"schema": 7, "sequence": "MRI acquisition",
         "protocol": asdict(protocol)}, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
 def load_protocol(path):
     doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition"),(5,"MRI acquisition"),(6,"MRI acquisition")):
+    if (doc.get("schema"),doc.get("sequence")) not in ((1,"3D spoiled ME-GRE"),(2,"spoiled ME-GRE"),(3,"spoiled ME-GRE"),(4,"MRI acquisition"),(5,"MRI acquisition"),(6,"MRI acquisition"),(7,"MRI acquisition")):
         raise ValueError("Unsupported MRI Digital Twin protocol schema.")
     data = doc["protocol"]
     names={f.name for f in fields(Protocol)}
@@ -143,12 +148,14 @@ def load_protocol(path):
     family_fields={"family","refocus_deg","refocus_ms","refocus_phase_deg","epi_spacing_ms"}
     parallel_fields={"parallel_mode","accel_y","accel_z","caipi_shift","acs_y","acs_z","grappa_lambda"}
     mp_fields={x for x in names if x.startswith("mp_")}
+    if doc["schema"]<7:names.discard("orientation_deg")
     if doc["schema"]<6:names-=mp_fields
     expected=names if doc["schema"]>=5 else names-parallel_fields if doc["schema"]==4 else names-parallel_fields-family_fields if doc["schema"]==3 else names-parallel_fields-family_fields-added
     if set(data)!=expected:
         raise ValueError("Protocol fields do not match supported schema.")
     for key in ("te_ms", "fov_mm", "matrix", "center_mm"):
         data[key] = tuple(data[key])
+    if "orientation_deg" in data:data["orientation_deg"]=tuple(data["orientation_deg"])
     p = Protocol(**data)
     validate_parameters(p)
     return p
@@ -157,11 +164,11 @@ def load_protocol(path):
 def validate_parameters(p):
     from .parallel import validate_parallel
     validate_parallel(p)
-    for name in ("fov_mm","matrix","center_mm"):
+    for name in ("fov_mm","matrix","center_mm","orientation_deg"):
         if len(getattr(p,name)) != 3:
             raise ValueError(f"{name} must have three components.")
     values = [p.tr_ms, p.flip_deg, p.rf_ms, p.bandwidth_hz_px, p.spoiler_cycles,
-              *p.te_ms, *p.fov_mm, *p.center_mm, *p.matrix, p.averages,p.rf_spoiling_deg,p.dummy_scans,p.rf_tbw,p.refocus_deg,p.refocus_ms,p.refocus_phase_deg,p.epi_spacing_ms]
+              *p.te_ms, *p.fov_mm, *p.center_mm, *p.orientation_deg, *p.matrix, p.averages,p.rf_spoiling_deg,p.dummy_scans,p.rf_tbw,p.refocus_deg,p.refocus_ms,p.refocus_phase_deg,p.epi_spacing_ms]
     if not all(math.isfinite(x) for x in values):
         raise ValueError("All numeric parameters must be finite.")
     if not isinstance(p.name,str) or not p.name.strip():
@@ -229,6 +236,12 @@ def trapezoid(moment, gmax, slew):
 
 
 def timing(p,h,ky_index=None,kz_index=None):
+    if any(p.orientation_deg):
+        from dataclasses import replace
+        from .planning_geometry import rotation
+        # L1 row norm bounds physical per-axis gradient/slew for arbitrary signed logical moments.
+        scale=float(np.max(np.sum(np.abs(rotation(p)),axis=1)))
+        h=replace(h,gradient_max_mt_m=h.gradient_max_mt_m/scale,slew_max_t_m_s=h.slew_max_t_m_s/scale)
     if p.family=="MP2RAGE":
         from .mp2rage import mp_timing
         return mp_timing(p,h)
@@ -250,6 +263,7 @@ def gre_timing(p,h,ky_index=None,kz_index=None):
         h.slew_max_t_m_s,h.rf_max_ut,h.absorbing_mass_kg)<=0 or h.absorption_w_per_ut2<0:
         raise ValueError("Invalid scanner hardware settings.")
     if h.nucleus not in ('1H','2H'): raise ValueError('Unsupported nucleus.')
+    from .planning_geometry import slice_center_projection
     gamma=h.gamma_hz_t
     gmax=h.gradient_max_mt_m*1e-3
     slew=h.slew_max_t_m_s
@@ -311,6 +325,6 @@ def gre_timing(p,h,ky_index=None,kz_index=None):
              moment("Gy",last,-ky),moment("Gz",last,-kz))
     minimum_tr=last+post
     if minimum_tr>tr+1e-10: errors.append("TR too short for final readout, rewinds and spoiler.")
-    return dict(errors=errors,waves=waves,rf_s=rf,rf_start_s=rf_start,rf_center_s=rf_start+rf/2,slice_gradient_mt_m=gz_slice*1e3,rf_carrier_hz=h.carrier_hz+gamma*gz_slice*p.center_mm[2]*1e-3,adc=[(float(c),float(c+read)) for c in adc_starts],
+    return dict(errors=errors,waves=waves,rf_s=rf,rf_start_s=rf_start,rf_center_s=rf_start+rf/2,slice_gradient_mt_m=gz_slice*1e3,rf_carrier_hz=h.carrier_hz+gamma*gz_slice*slice_center_projection(p)*1e-3,adc=[(float(c),float(c+read)) for c in adc_starts],
                 dwell_s=dwell,readout_mt_m=gx*1e3,min_tr_ms=minimum_tr*1e3,
                 rf=rf_estimate(p,h))

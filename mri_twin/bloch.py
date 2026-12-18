@@ -8,6 +8,7 @@ positive frequency offset, negative Fourier encoding. RF phase zero excites +x.
 No gradient raster, coil EM, motion, exchange or diffusion yet.
 """
 import numpy as np
+from .planning_geometry import world_points, oriented_bounds
 from .protocol import timing, rf_envelope
 from .field_model import maps_at
 
@@ -145,7 +146,7 @@ def object_bounds(s):
 
 def sampling_axes(p,h,s):
     """Subvoxel centres, optionally extending encoded support beyond FOV."""
-    bounds=object_bounds(s)
+    bounds=oriented_bounds(p,object_bounds(s))
     result=[]
     k=h.supersampling
     for i,(n,f,c,d) in enumerate(zip(p.matrix,p.fov_mm,p.center_mm,p.voxel_mm)):
@@ -202,12 +203,12 @@ def spin_chunks(p,h,s,tissues,fit):
         xyz=np.column_stack([a[i] for a,i in zip(axes,ind)])
         mixed=getattr(s.phantom,"heterogeneous",False)
         if mixed:
-            f=s.phantom.fractions_at(xyz*1e-3)
+            f=s.phantom.fractions_at(world_points(p,xyz)*1e-3)
             row,pool=np.nonzero(f>0)
             xyz=xyz[row]; labels=np.array([1,3,4],np.uint8)[pool]
             weights=f[row,pool]
         else:
-            labels=s.phantom.tissue_labels(xyz*1e-3)
+            labels=s.phantom.tissue_labels(world_points(p,xyz)*1e-3)
             valid=labels>0
             xyz=xyz[valid]; labels=labels[valid]
             weights=1.
@@ -222,12 +223,12 @@ def spin_chunks(p,h,s,tissues,fit):
             delta[m]=t["offset_hz"]-h.uniform_b0_offset_hz
         if mixed:density*=weights
         elif s.phantom.kind=="pd_volume":
-            density*=s.phantom.pd_at(xyz*1e-3)
-        if getattr(s.phantom,"quantitative",False):t1,t2,t2star=s.phantom.relaxation_at(xyz*1e-3)
+            density*=s.phantom.pd_at(world_points(p,xyz)*1e-3)
+        if getattr(s.phantom,"quantitative",False):t1,t2,t2star=s.phantom.relaxation_at(world_points(p,xyz)*1e-3)
         valid=density>0
         xyz=xyz[valid]; density=density[valid]; t1=t1[valid]; t2=t2[valid]; t2star=t2star[valid]; delta=delta[valid]
         if not len(xyz):yield None;continue
-        _,b0,b1=maps_at(xyz,h,fit)
+        _,b0,b1=maps_at(world_points(p,xyz),h,fit)
         df=b0+delta
         density/=h.supersampling**3
         # For a Lorentzian offset distribution, exp(-2pi HWHM*t) gives
@@ -285,7 +286,7 @@ def direct_encode(raw,p,h,s,tissues,fit,scale,progress=lambda x:None):
         # Actual coil field at each subvoxel spin. Keep singular wire exclusion
         # consistent with the displayed receive map.
         coil=np.zeros((len(xyz),nc),np.complex64)
-        points=xyz*.001
+        points=world_points(p,xyz)*.001
         for c,loop in enumerate(s.receive.loops()):
             r=points-np.asarray(loop.center_m)
             axial=r@np.asarray(loop.normal)

@@ -39,6 +39,7 @@ def read_session(path):
         raise ValueError("Unsupported session format.")
     values=dict(doc["protocol"])
     for key in ("te_ms","matrix","fov_mm","center_mm"):values[key]=tuple(values[key])
+    if "orientation_deg" in values:values["orientation_deg"]=tuple(values["orientation_deg"])
     p=Protocol(**values); h=Hardware(**doc["hardware"])
     validate_parameters(p); timing(p,h)
     spec=dict(doc["phantom"])

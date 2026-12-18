@@ -4,6 +4,7 @@ Each RF interval uses the existing finite-pulse Bloch propagator. Free
 intervals integrate gradients exactly; each actual ADC line sums spin signals.
 """
 import numpy as np
+from .planning_geometry import world_points
 from .bloch import (backend,to_host,rf_operator,apply_rf,gradient_integral,
                     sampling_axes,spin_chunks,line_order,rf_phase,estimate_work,spin_chunk_size)
 from .protocol import timing
@@ -32,7 +33,7 @@ def encode_events(raw,p,h,s,tissues,fit,scale,progress):
         if group is None:
             progress(30+int(60*(batch+1)/chunks));continue
         xyz,density,t1,t2,df,b1=group; count+=len(xyz)
-        points=xyz*.001
+        points=world_points(p,xyz)*.001
         coil=np.zeros((nc,len(xyz)),np.complex64)
         for c,loop in enumerate(s.receive.loops()):
             d=points-np.asarray(loop.center_m); normal=np.asarray(loop.normal)

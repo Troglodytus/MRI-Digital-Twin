@@ -126,6 +126,9 @@ def rotate(mxy,mz,wx,wy,wz,dt,t1,t2,xp):
 def simulate_pulseq(path,folder,p,h,s,progress=lambda n:None):
     from .preview import loop_field,tissue_parameters
     import shutil
+    # Imported Pulseq defines scanner-coordinate gradients; native orientation
+    # must not rotate the physical coordinates of this independent acquisition.
+    p=replace(p,orientation_deg=(0.,0.,0.))
     if p.is_2d:
         # Use full physical object depth, not the native protocol's slice
         # extent, because the imported RF waveform determines excitation.

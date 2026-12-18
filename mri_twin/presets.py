@@ -52,7 +52,7 @@ def adapt_protocol(p,h,name,keep_geometry=True):
     """
     q=protocol_preset(name,h.b0_t)
     if keep_geometry and (q.family!="EPI" or p.is_2d) and (q.family!="MP2RAGE" or not p.is_2d):
-        q=replace(q,matrix=p.matrix,fov_mm=p.fov_mm,center_mm=p.center_mm,averages=p.averages)
+        q=replace(q,matrix=p.matrix,fov_mm=p.fov_mm,center_mm=p.center_mm,orientation_deg=p.orientation_deg,averages=p.averages)
     # Derive a physically feasible RF duration from actual limits, not B0 alone.
     from .protocol import rf_estimate
     for _ in range(12):

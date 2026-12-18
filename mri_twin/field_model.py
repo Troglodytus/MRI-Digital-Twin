@@ -4,6 +4,7 @@ Coefficients are ppm at 80 mm from isocentre; maps are Hz relative to the
 selected nucleus's nominal Larmor frequency. No susceptibility or coil-current solver.
 """
 import numpy as np
+from .planning_geometry import world_points
 
 
 def basis(x,y,z):
@@ -32,6 +33,7 @@ def shim_fit(p,h,phantom):
     axes=[np.linspace(c-f/2,c+f/2,25 if i<2 or not p.is_2d else 5)
           for i,(c,f) in enumerate(zip(p.center_mm,p.fov_mm))]
     xyz=np.stack(np.meshgrid(*axes,indexing="ij"),axis=-1)
+    xyz=world_points(p,xyz)
     roi=phantom.tissue_labels(xyz*1e-3)>0
     pts=xyz[roi]
     if not len(pts):raise ValueError("No phantom tissue in prescribed shim ROI.")
